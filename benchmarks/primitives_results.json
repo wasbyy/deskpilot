@@ -1,0 +1,52 @@
+{
+  "display": "right",
+  "display_size": "1080x1920",
+  "dpi": 96,
+  "runs": 3,
+  "ocr_ms": {
+    "naive_cold_runs": [
+      426,
+      423,
+      406
+    ],
+    "naive_cold_median": 423,
+    "deskpilot_warm_runs": [
+      117,
+      116,
+      124
+    ],
+    "deskpilot_warm_median": 117,
+    "speedup_x": 3.62
+  },
+  "diff_crop_ms": {
+    "naive_cold_runs": [
+      77,
+      84,
+      82
+    ],
+    "naive_cold_median": 82,
+    "deskpilot_warm_runs": [
+      45,
+      49,
+      52
+    ],
+    "deskpilot_warm_median": 49,
+    "speedup_x": 1.67
+  },
+  "uia_tree_ms_median": 82,
+  "icon_match_ms_median": 140,
+  "form_batch_7steps_ms": {
+    "runs": [
+      2032,
+      1985,
+      1948
+    ],
+    "median": 1985,
+    "note": "Includes intentional 1200ms async delay inside bench_app.ps1"
+  },
+  "vnc_mock": {
+    "vnc_ram_read_ms_median": 0.63,
+    "vnc_diff_crop_ms_median": 5.03,
+    "vnc_pointer_click_ms_median": 40.8
+  }
+}

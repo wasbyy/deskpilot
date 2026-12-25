@@ -1,0 +1,13 @@
+{
+  "stop_on_error": true,
+  "abort_on_unexpected_change": false,
+  "steps": [
+    { "action": "set_value", "window": "Order Form", "automation_id": "FieldName", "value": "Alex" },
+    { "action": "set_value", "window": "Order Form", "automation_id": "FieldCity", "value": "Berlin" },
+    { "action": "set_value", "window": "Order Form", "automation_id": "FieldNote", "value": "Priority batch" },
+    { "action": "click_element", "window": "Order Form", "automation_id": "ConfirmCheck" },
+    { "action": "click_element", "window": "Order Form", "automation_id": "ProcessButton" },
+    { "action": "wait_element", "window": "Order Form", "find": "Ready: #42", "timeout_sec": 10 },
+    { "action": "click_icon", "name": "confirm_badge", "threshold": 0.9 }
+  ]
+}
