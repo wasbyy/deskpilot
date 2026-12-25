@@ -18,9 +18,9 @@ python benchmarks/run_v2_verification.py
 
 ## 1. v0.2 Verification Suite (`benchmarks/v2_verification_results.json`)
 
-### 1a. Bilingual OCR & Template-Free Icon Suite (96 DPI / 175% DPI, Light & Dark Themes)
+### 1a. Bilingual OCR & Template-Free Icon Synthetic Smoke Suite (96 DPI / 175% DPI, Light & Dark Themes)
 
-Synthetic UI cards (`640×220`) mixing Latin, Cyrillic, punctuation, and small textless icons (`"Ready: #42"`, `"WISE MALL"`, `"Статус: Готово #42"`, `"Заказ #109 — Оплачен"`, `"Проверка UI: OK"`, `"Поиск товара: 2026"`).
+Synthetic smoke suite of 4 UI cards (12 lines total, `640×220`) mixing Latin, Cyrillic, punctuation, and small textless icons (`"Ready: #42"`, `"WISE MALL"`, `"Статус: Готово #42"`, `"Заказ #109 — Оплачен"`, `"Проверка UI: OK"`, `"Поиск товара: 2026"`). Note: this is a fast reproducible smoke check rather than a 100+ screenshot benchmark like ScreenSpot-Pro.
 
 | Backend | `strict_CER` | Text `Click-in-BBox` | Icon Hit Rate (`icon_cv`) | `p50` | `p95` |
 |---|---:|---:|---:|---:|---:|

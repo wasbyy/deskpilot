@@ -1,53 +1,99 @@
-# DeskPilot
+<p align="center">
+  <img src="docs/assets/banner.jpg" alt="DeskPilot — Fast, GPU-Free Computer Use for AI Agents" width="100%">
+</p>
 
-**Fast, GPU-free Computer Use for AI agents** — multi-monitor Windows (native COM UI Automation, Monitor Fence, dirty-tile capture, bilingual RapidOCR, verified speculative batching) and isolated VNC/RFB virtual displays (`ZRLE`, `ContinuousUpdates`, `Fence`), exposed via a **zero-dependency MCP server** and CLI.
+<p align="center">
+  <a href="https://github.com/wasbyy/deskpilot/actions/workflows/ci.yml"><img src="https://github.com/wasbyy/deskpilot/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+">
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white" alt="Windows 10/11">
+  <img src="https://img.shields.io/badge/MCP-stdio%20%2F%20zero--deps-10B981" alt="MCP Native">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License"></a>
+</p>
 
-[Русская версия (README.ru.md)](README.ru.md) · [Architecture](docs/architecture.md) · [MCP Setup](docs/mcp-setup.md) · [Benchmarks](benchmarks/RESULTS.md)
+<p align="center">
+  <b>Fast, GPU-free Computer Use for AI agents</b> — pin an agent to one monitor while you keep working on the others, or drive an isolated VNC desktop without touching your mouse.
+</p>
+
+<p align="center">
+  <a href="README.ru.md">Русская версия</a> ·
+  <a href="#60-second-quickstart">Quickstart</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="docs/architecture.md">Architecture</a> ·
+  <a href="docs/mcp-setup.md">MCP Setup</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
 ---
 
-## What's New in v0.2.0
+## The Problem DeskPilot Solves
 
-1. **Native COM `CUIAutomation8` on a dedicated MTA thread:** replaces PowerShell subprocess IPC (`82 ms` tree walk) with cached `FindAllBuildCache` reads (**35.0 ms**, **2.34× faster**) and Win32 `EnumWindows` (**<1 ms**). Includes targeted `WM_GETOBJECT(OBJID_CLIENT)` wake-up for lazy Chromium/Electron/WebView2 trees, `TogglePattern`-first checkbox handling, `LegacyIAccessible.DoDefaultAction` / `BM_CLICK` cascade, and `PrintWindow(PW_RENDERFULLCONTENT)` capture for occluded windows without stealing focus.
-2. **Bilingual RU+EN OCR in RAM + 3-layer grounding (`desktop_ground` / `vnc_ground`):** optional `rapidocr` 3.x + `openvino` (`eslav` `PP-OCRv5` mobile, dark-mode inversion, 2× cubic upscale on 96 DPI, homoglyph folding, incremental dirty-rect updates) drops `strict_CER` from **34.01%** (WinRT `en`) to **4.76%** and lifts text `Click-in-BBox` from **66.7%** to **100.0%**. Template-free icon detection (built-in MIT OpenCV morphological detector + optional external ONNX/OpenVINO YOLO via `DESKPILOT_ICON_MODEL`) adds edge-offset mini Set-of-Mark badges and 1:1/2× ruler zoom crops.
-3. **Verified Speculative Batching + SQLite UI State Graph:** `batch` steps now accept `id`, `effect` (`readonly | reversible | irreversible`), `idempotent`, `pre`, `settle` (`mode: "auto"` with blinking-caret and taskbar filtering), and `post` guards. Irreversible actions write a `WAL` intent before dispatch, **never auto-retry** on ambiguous outcome (`UNKNOWN_COMMIT`), and return a compact `recovery_packet` (`dispatched`, `committed_prefix`, `violated_guard`, failure crop) on abort. Password/login windows automatically bypass route caching.
-4. **Lossless VNC/RFB 3.8 upgrade:** adds `ZRLE (16)` (**87.7× compression** on a synthetic `1665×986` office frame: **74.8 KB** vs **6.57 MB** `Raw`), `ContinuousUpdates (-313)`, `Fence (-312)` (non-empty 4-byte payload), double-buffered `-223`/`-308` resize (zero black frames), read-only `get_frame_view()`, dirty-rect ring, `try/finally` modifier release, and `xclip` + `ctrl+v` Cyrillic typing support on the optional shell backend.
-5. **Persistent lifecycle:** HTTP/1.1 keep-alive connection pooling plus Windows `ONLOGON` Scheduled Task helpers (`deskpilot daemon autostart-install`).
+Most computer-use scripts break down on real workstations: they fight you for the mouse cursor, miscalculate coordinates across mixed-DPI monitors (e.g. `175%` + `100%`), burn seconds sending full screenshots to an LLM for every click, and blindly repeat dangerous buttons when an app lags.
+
+DeskPilot fixes this on a **regular laptop without an NVIDIA GPU** (no PyTorch, no CUDA, no heavy local VLM):
+
+| Capability | What it means in practice |
+|---|---|
+| **Monitor Fence & Human-Interrupt Guard** | Pin the agent to one monitor (`left` / `center` / `right`) while you work on the rest. Out-of-bounds clicks are blocked, and physical batches abort immediately (`USER_INTERRUPTED`) if you move the mouse. |
+| **Native Windows Control First** | Reads interactive controls directly via Windows UI Automation (**35 ms**, **0 screenshots**) and clicks/types via native patterns without moving your cursor. Wakes up lazy Chromium/Electron trees automatically and captures occluded windows without stealing focus. |
+| **Smart Vision When There Is No UI Tree** | For closed canvases and remote desktops: bilingual EN+RU OCR in RAM (`RapidOCR` + `OpenVINO`), template-free icon detection, and a 3-layer `ground` tool with edge-offset mini badges and coordinate rulers. |
+| **Verified Batches Instead of 10 Round-Trips** | Runs multi-step UI sequences in one tool call with fast local `pre`/`post` checks, adaptive settle waiting, a write-ahead log (`WAL`) that **never auto-retries irreversible actions**, and a compact `recovery_packet` on failure. |
+| **Isolated VNC / RFB Virtual Displays** | Connects to any VNC desktop with `shared=1` (never kicks your viewer), compresses frames **87.7×** losslessly (`ZRLE`), pushes updates without polling, and never touches your host cursor. |
 
 ---
 
-## Real Benchmarks (Intel Core Ultra 5 125H, No NVIDIA GPU)
+## How It Works
 
-See full methodology and raw outputs in [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
+```mermaid
+flowchart LR
+    LLM["AI Agent (Claude / Cursor / Codex / custom)"]
+    MCP["DeskPilot MCP / CLI"]
+    W1["Native Windows Apps\nCOM UIA (35 ms) · 0 screenshots"]
+    W2["Canvases & Electron\nBilingual OCR + Icon Grounding"]
+    W3["Isolated VNC Desktop\nZRLE (87.7×) · Push Updates"]
+    SAFE["Speculative Batch Engine\npre/post guards · WAL · SQLite Graph"]
 
-### Live LLM A/B Test (Same Form, Same Fast Model)
+    LLM --> MCP --> SAFE
+    SAFE --> W1
+    SAFE --> W2
+    SAFE --> W3
+```
 
-| Metric | Naive step-by-step screenshots | **DeskPilot** (UIA + batch) | Difference |
-|---|---:|---:|---:|
-| **End-to-end wall time** | **287.6 s** (4m 48s) | **22.1 s** | **13.0× faster** |
-| **Time inside test app** | **272.1 s** | **25.1 s** *(batch: **2.82 s**)* | **10.8× faster** |
-| **Tool calls** | **64** | **5** *(3 task + 2 cleanup)* | **12.8× fewer** |
-| **Screenshots sent to LLM** | **15** | **0** | **−100%** |
+### 3-Layer Grounding Demo (`desktop_ground` / `vnc_ground`)
 
-### v0.2 Verification Suite (`benchmarks/run_v2_verification.py`)
+When an app exposes no accessibility tree, `ground` combines bilingual OCR, template-free icon detection, and non-occluding mini badges placed outside small icons — with an absolute coordinate ruler for exact fallback:
 
-| Check | v0.1 / Baseline | **v0.2** | Result |
+<p align="center">
+  <img src="docs/assets/ground_demo.png" alt="DeskPilot 3-layer grounding with coordinate ruler and non-occluding mini icon badges" width="88%">
+</p>
+
+---
+
+## Benchmarks
+
+Measured locally on an **Intel Core Ultra 5 125H** laptop (**no NVIDIA GPU**, 3 mixed-DPI monitors `175% / 175% / 100%`, Python 3.13.2). Full methodology and raw JSON outputs live in [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
+
+<p align="center">
+  <img src="docs/assets/benchmark_chart.png" alt="DeskPilot v0.2 Benchmarks Chart" width="100%">
+</p>
+
+| Check | Baseline | **DeskPilot v0.2** | Result |
 |---|---:|---:|---|
-| UIA window list (`EnumWindows`) | ~430 ms (UIA root walk) | **<1 ms** | Instant scoping |
-| UIA tree read (form controls) | 82.0 ms (PS1 `TreeWalker`) | **35.0 ms** (COM `MTA`) | **2.34× faster** |
-| Form batch overhead (excl. 1.2 s timer) | 785 ms (7 steps) | **439 ms** (8 steps) | **1.79× lower overhead** |
-| OCR `strict_CER` / `Click-in-BBox` (RU+EN, 96/175%, dark/light) | 34.01% / 66.7% (`WinRT en`) | **4.76% / 100.0%** (`RapidOCR OV`) | **7.1× fewer errors** |
-| Icon hit rate (without templates) | Manual template only | **100.0%** (`icon_cv`) | Zero template setup |
-| Mock RFB `1665×986` full frame | 6,566,776 B (`Raw`) | **74,850 B** (`ZRLE`) | **87.7× smaller** |
-| Speculative modal guard / irreversible no-retry | Blind batch | **10/10 blocked / 0 false retries** | Safe failure stop |
+| **Live LLM form task** *(same fast model)* | 287.6 s *(64 calls, 15 screenshots)* | **22.1 s** *(5 calls, 0 screenshots)* | **13.0× faster** *(4–6× even on 1 undisturbed monitor)* |
+| **Windows UIA tree read** | 82.0 ms *(v0.1 PowerShell)* | **35.0 ms** *(COM MTA)* | **2.34× faster** (`<1 ms` window list) |
+| **Form batch overhead** *(excl. 1.2 s app timer)* | 785 ms *(7 steps)* | **439 ms** *(8 steps)* | **1.79× lower overhead** |
+| **OCR smoke suite** *(RU+EN, 96/175%, dark/light)* | 34.01% CER / 66.7% BBox *(WinRT en)* | **4.76% CER / 100.0% BBox** *(RapidOCR OV)* | **7.1× fewer errors** *(100% icon hit)* |
+| **VNC `1665×986` full frame** *(mock RFB)* | 6.57 MB *(Raw)* | **74.8 KB** *(ZRLE lossless)* | **87.7× smaller** |
+| **Mid-batch stress test** *(modal / irreversible)* | Blind batch | **10/10 blocked / 0 false retries** | Safe failure stop |
 
-> **Honest scope note:** On pure web tasks, direct browser/DOM MCPs remain faster (in our comparison: **2m 08s** browser MCP vs **2m 50s** DeskPilot GUI). Use browser MCPs for websites; use DeskPilot for **native Windows apps**, closed canvases/Electron, and **isolated VNC desktops**. Also note that `RapidOCR` trades speed (**~183–203 ms** per crop on CPU) for high multilingual accuracy; set `DESKPILOT_OCR_BACKEND=winrt` if you need ~19 ms English-only crops. On OpenVINO vs ONNXRuntime CPU (`eslav` `PP-OCRv5` 1× crop): **183.0 ms** vs **993.1 ms** (**5.4× faster** with OpenVINO).
+> **Honest trade-offs:**
+> - **Websites:** use a browser/DOM MCP for web pages — in our comparison, direct browser control was faster (**2m 08s** vs **2m 50s** GUI). DeskPilot is built for **native Windows apps**, closed canvases/Electron, and **isolated VNC desktops**.
+> - **OCR speed vs accuracy:** `RapidOCR` takes ~**183–203 ms** per crop on CPU (5.4× faster on OpenVINO than ONNXRuntime's 993 ms) in exchange for accurate bilingual Russian+English reading; set `DESKPILOT_OCR_BACKEND=winrt` if you want ~19 ms English-only checks.
 
 ---
 
 ## 60-Second Quickstart
 
-**Requirements:** Windows 10/11, Python 3.10+ (tested on Python 3.13.2 AMD64).
+**Requirements:** Windows 10/11, Python 3.10+.
 
 ```powershell
 git clone https://github.com/wasbyy/deskpilot.git
@@ -60,7 +106,7 @@ pip install -e .
 pip install -e ".[vision]"
 ```
 
-### Connect to any MCP client (Claude Desktop, Cursor, Antigravity, Windsurf)
+### Connect to Any MCP Client (Claude Desktop, Cursor, Antigravity, Windsurf)
 
 ```json
 {
@@ -73,39 +119,42 @@ pip install -e ".[vision]"
 }
 ```
 
-Use `--backend both` to expose both Windows desktop (`desktop_*`) and isolated VNC (`vnc_*`) tools. All env vars and autostart commands are in [docs/mcp-setup.md](docs/mcp-setup.md).
+Use `--backend both` to expose both Windows desktop (`desktop_*`) and isolated VNC (`vnc_*`) tools. See [docs/mcp-setup.md](docs/mcp-setup.md) for all environment variables and `ONLOGON` autostart setup.
 
-### Quick CLI examples
+### Quick CLI Examples
 
 ```powershell
-# Pin agent to the right display and inspect interactive controls without screenshots
+# Pin agent to the right display and read controls without screenshots
 deskpilot desktop screens
 deskpilot desktop scope --display right
 deskpilot desktop tree --window "Notepad"
 
-# 3-layer grounding (UIA + bilingual OCR + icon boxes + optional mini SoM & ruler zoom)
+# 3-layer grounding for closed canvases / Electron apps
 deskpilot desktop ground --window "MyApp"
 
-# Run a verified speculative batch (pre/post guards + WAL + recovery_packet)
+# Run a verified speculative batch with pre/post guards and WAL protection
 deskpilot desktop batch --file examples/batch_form_example.json
 
-# Optional: start desktop daemon automatically on Windows logon (eliminates ~1.1 s cold start)
+# Optional: eliminate cold start by launching the daemon at Windows logon
 deskpilot daemon autostart-install --mode desktop
 ```
 
 ---
 
-## Tool Overview
+## MCP Tools
 
-**Windows Desktop (`desktop_*`):** `desktop_screens`, `desktop_set_scope`, `desktop_windows`, `desktop_tree`, `desktop_click_element`, `desktop_set_value`, `desktop_ocr`, `desktop_ground`, `desktop_diff_crop`, `desktop_click_text`, `desktop_wait`, `desktop_icon`, `desktop_input`, `desktop_route`, `desktop_batch`.
+- **Windows Desktop (`desktop_*`):** `desktop_screens`, `desktop_set_scope`, `desktop_windows`, `desktop_tree`, `desktop_click_element`, `desktop_set_value`, `desktop_ocr`, `desktop_ground`, `desktop_diff_crop`, `desktop_click_text`, `desktop_wait`, `desktop_icon`, `desktop_input`, `desktop_route`, `desktop_batch`.
+- **Isolated VNC / RFB (`vnc_*`):** `vnc_status`, `vnc_ocr`, `vnc_ground`, `vnc_diff_crop`, `vnc_click_text`, `vnc_wait`, `vnc_icon`, `vnc_input`, `vnc_route`, `vnc_batch`.
 
-**Isolated VNC / RFB (`vnc_*`):** `vnc_status`, `vnc_ocr`, `vnc_ground`, `vnc_diff_crop`, `vnc_click_text`, `vnc_wait`, `vnc_icon`, `vnc_input`, `vnc_route`, `vnc_batch`.
-
-See [examples/skill_template.md](examples/skill_template.md) for a ready-to-paste agent routing prompt.
+Ready-to-paste agent routing prompt: [examples/skill_template.md](examples/skill_template.md).
 
 ---
 
-## Development, Tests & License Purity
+## Security, Tests & License
+
+- Both daemons bind strictly to `127.0.0.1` with a random per-run `X-Token`.
+- Password and login windows automatically bypass route caching.
+- **Pure MIT codebase** — no bundled AGPL weights (external ONNX/OpenVINO icon detectors are optional via `DESKPILOT_ICON_MODEL`).
 
 ```powershell
 pytest -v
@@ -113,8 +162,4 @@ ruff check src tests benchmarks
 python benchmarks/run_v2_verification.py
 ```
 
-Both daemons bind exclusively to `127.0.0.1` and authenticate requests with a random per-run `X-Token`. This repository contains **MIT-licensed code only** (no bundled AGPL model weights). You may optionally point `DESKPILOT_ICON_MODEL` at your own ONNX/OpenVINO UI detector.
-
-## License
-
-[MIT](LICENSE)
+See [CHANGELOG.md](CHANGELOG.md) for release notes. Licensed under [MIT](LICENSE).
