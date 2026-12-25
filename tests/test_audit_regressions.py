@@ -415,3 +415,30 @@ def test_printwindow_no_rect_typeerror_with_uia():
         assert rect[2] > 0 and rect[3] > 0
     finally:
         uia.close()
+
+
+def test_parse_region_negative_and_side_monitor_absolute_coords():
+    from deskpilot.core.vision import parse_region
+
+    assert parse_region("-3072,433,1000,300", 3072, 1920, origin=(-3072, 433)) == (0, 0, 1000, 300)
+    assert parse_region("-2170,1380,400,60", 3072, 1920, origin=(-3072, 433)) == (902, 947, 400, 60)
+    assert parse_region("0,0,1000,300", 3072, 1920, origin=(-3072, 433)) == (0, 0, 1000, 300)
+    assert parse_region("3900,200,400,300", 1080, 1920, origin=(3840, 103)) == (60, 97, 400, 300)
+    assert parse_region("100,200,400,300", 1080, 1920, origin=(3840, 103)) == (100, 200, 400, 300)
+
+
+def test_desktop_scope_persists_across_restarts(tmp_path):
+    st1 = DesktopState(str(tmp_path))
+    try:
+        res = st1.op_scope_set({"display": "all", "restore_cursor": True, "interrupt_px": 120})
+        assert res["ok"] is True
+    finally:
+        st1.close()
+
+    st2 = DesktopState(str(tmp_path))
+    try:
+        assert st2.scope["display"] == "all"
+        assert st2.scope["restore_cursor"] is True
+        assert st2.scope["interrupt_px"] == 120
+    finally:
+        st2.close()

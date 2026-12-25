@@ -13,6 +13,7 @@ All notable changes to DeskPilot are documented here.
 - **Speculative batch safety & `DaemonClient` idempotency:** guards non-`dict` step entries (`INVALID_STEP`), always captures a failure evidence crop even without `pre`/`post`/`settle`, supports early `settle` exit on cheap `post` guards, forwards `lang` to `ocr_crop`, and prevents mutating `POST` auto-retries on freshly opened connections.
 - **CLI, MCP, and coordinate validation:** exposed `--with-som`, `--zoom-region`, `--max-elements`, `--no-incremental`, `--ignore-stale`, `--abort-on-jump`, `--jump-threshold`, `--sync-fence`, `--clipboard-op`, `--batch-id`, and `--limit` in `cli.py`, aligned `mcp_server.py` tool schemas, and added explicit missing-coordinate checks in `desktop_daemon.py`.
 - **Shell `xclip` safety:** redirects `xclip -in` stdout/stderr to `/dev/null` with a 50 ms settle before `ctrl+v`.
+- **Side-monitor `parse_region`, persistent `scope.json`, and detached daemon launch:** `parse_region()` accepts negative/absolute virtual-desktop coordinates and converts them to monitor-relative bounds; `DesktopState` persists monitor scope in `scope.json` across restarts; `DaemonClient.ensure_started()` launches Windows daemons detached with `CREATE_BREAKAWAY_FROM_JOB` fallback so ephemeral shells do not kill the daemon.
 
 ### Added
 - **Complex 5-phase live quality benchmark (`benchmarks/complex_app.ps1`, `benchmarks/run_complex_quality_bench.py`)** and 20-card multi-category RU+EN vision suite (`1.98%` strict CER, `100.0%` BBox, `100.0%` icon hit across 40 icons).

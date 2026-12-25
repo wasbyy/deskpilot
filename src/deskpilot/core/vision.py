@@ -13,13 +13,26 @@ import cv2
 import numpy as np
 
 
-def parse_region(region_str: str | None, width: int, height: int) -> tuple[int, int, int, int] | None:
+def parse_region(
+    region_str: str | None,
+    width: int,
+    height: int,
+    origin: tuple[int, int] = (0, 0),
+) -> tuple[int, int, int, int] | None:
     if not region_str:
         return None
-    m = re.match(r"^\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*$", str(region_str))
+    m = re.match(r"^\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*$", str(region_str))
     if not m:
         raise ValueError(f"Invalid region format '{region_str}', expected 'x,y,w,h'")
     rx, ry, rw, rh = (int(m.group(i)) for i in range(1, 5))
+    ox, oy = int(origin[0]), int(origin[1])
+    if (ox != 0 or oy != 0) and (
+        (ox <= rx < ox + width and oy <= ry < oy + height and (rx < 0 or ry < 0 or rx >= width or ry >= height))
+        or (rx < 0 and ox < 0)
+    ):
+        # Автоматически переводим абсолютные виртуальные координаты бокового монитора в относительные
+        rx -= ox
+        ry -= oy
     rx = max(0, min(rx, width - 1))
     ry = max(0, min(ry, height - 1))
     rw = max(1, min(rw, width - rx))

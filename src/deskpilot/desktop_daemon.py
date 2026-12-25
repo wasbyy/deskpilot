@@ -62,6 +62,7 @@ class DesktopState:
         self.cache_dir = cache_dir
         self.icons_dir = os.path.join(cache_dir, "icons")
         self.routes_file = os.path.join(cache_dir, "routes.json")
+        self.scope_file = os.path.join(cache_dir, "scope.json")
         self.graph_file = os.path.join(cache_dir, "state_graph.db")
         os.makedirs(self.cache_dir, exist_ok=True)
         os.makedirs(self.icons_dir, exist_ok=True)
@@ -80,7 +81,38 @@ class DesktopState:
             "restore_cursor": False,
             "interrupt_px": 80,
         }
+        self._load_scope()
         self.server: ThreadingHTTPServer | None = None
+
+    def _load_scope(self) -> None:
+        if not os.path.exists(self.scope_file):
+            return
+        try:
+            with open(self.scope_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+            disp = str(data.get("display") or "").strip().lower()
+            if disp:
+                try:
+                    self._get_mon(disp)
+                    self.scope["display"] = disp
+                except ValueError:
+                    self.scope["display"] = "primary"
+            if "respect_user" in data:
+                self.scope["respect_user"] = bool(data["respect_user"])
+            if "restore_cursor" in data:
+                self.scope["restore_cursor"] = bool(data["restore_cursor"])
+            if "interrupt_px" in data:
+                self.scope["interrupt_px"] = max(20, int(data["interrupt_px"]))
+        except Exception:
+            pass
+
+    def _save_scope(self) -> None:
+        tmp = self.scope_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.scope, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, self.scope_file)
 
     def _get_mon(self, display_override: str | None = None):
         spec = display_override if display_override else self.scope["display"]
@@ -161,6 +193,7 @@ class DesktopState:
             self.scope["restore_cursor"] = bool(body["restore_cursor"])
         if "interrupt_px" in body:
             self.scope["interrupt_px"] = max(20, int(body["interrupt_px"]))
+        self._save_scope()
         mon, _ = self._get_mon()
         return {
             "ok": True,
@@ -228,14 +261,14 @@ class DesktopState:
         mon, _ = self._get_mon(display_override)
         if int(hwnd or 0) > 0:
             frame, (wx, wy, ww, wh) = win_capture.capture_window_bgr(int(hwnd))
-            reg = parse_region(region_str, ww, wh)
+            reg = parse_region(region_str, ww, wh, origin=(wx, wy))
             if reg:
                 rx, ry, rw, rh = reg
                 return frame[ry : ry + rh, rx : rx + rw], frame, {**mon, "x": wx, "y": wy, "w": ww, "h": wh}, (wx + rx, wy + ry), reg
             return frame, frame, {**mon, "x": wx, "y": wy, "w": ww, "h": wh}, (wx, wy), None
 
         frame = win_capture.capture_rect_bgr(mon["x"], mon["y"], mon["w"], mon["h"])
-        reg = parse_region(region_str, mon["w"], mon["h"])
+        reg = parse_region(region_str, mon["w"], mon["h"], origin=(mon["x"], mon["y"]))
         if reg:
             rx, ry, rw, rh = reg
             view = frame[ry : ry + rh, rx : rx + rw]

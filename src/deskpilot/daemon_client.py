@@ -18,6 +18,9 @@ from deskpilot.vnc_daemon import DEFAULT_CACHE_DIR as VNC_CACHE_DIR
 from deskpilot.vnc_daemon import DEFAULT_PORT as VNC_PORT
 
 CREATE_NO_WINDOW = 0x08000000
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 AUTOSTART_TASK_NAME = "DeskPilotDesktopDaemon"
 
 
@@ -137,13 +140,34 @@ class DaemonClient:
         cmd = [sys.executable, "-X", "utf8", "-m", self.module, "--port", str(self.port), "--cache-dir", self.cache_dir]
         if self.mode == "vnc":
             cmd += ["--vnc-host", self.vnc_host, "--vnc-port", str(self.vnc_port), "--key-backend", self.key_backend]
-        subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
+        if os.name == "nt":
+            # Отрываем демон от Job Object временной оболочки, чтобы он жил между вызовами
+            flags_breakaway = CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+            flags_detached = CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+            try:
+                subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags_breakaway,
+                )
+            except OSError:
+                subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags_detached,
+                )
+        else:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
         deadline = time.perf_counter() + wait_timeout
         last_h = None
         while time.perf_counter() < deadline:
