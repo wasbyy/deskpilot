@@ -74,6 +74,8 @@ def test_resilient_icon_match_scale_and_theme():
 def test_bilingual_rapidocr_and_grounding(tmp_path):
     worker = OcrWorker(str(tmp_path))
     try:
+        # До первого вызова /ocr active_backend уже должен отражать rapidocr (а не winrt)
+        assert worker.active_backend.startswith("rapidocr:")
         for dark in (False, True):
             frame = _make_ui_sample(dark=dark)
             res = worker.recognize_bgr(frame, dpi=96)

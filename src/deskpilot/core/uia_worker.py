@@ -342,6 +342,13 @@ class _ComUiaThread:
                 box.append(resp)
                 ev.set()
         finally:
+            # Освобождаем все COM-указатели строго ДО CoUninitialize(), чтобы __del__ не вызывал Release после закрытия апартамента
+            cr = None
+            true_cond = None
+            uia = None
+            import gc
+
+            gc.collect()
             try:
                 ole32.CoUninitialize()
             except Exception:

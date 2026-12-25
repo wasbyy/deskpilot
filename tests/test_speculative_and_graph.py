@@ -124,3 +124,21 @@ def test_speculative_batch_modal_abort_and_irreversible_no_retry(tmp_path):
         assert len(wal) == 1 and wal[0]["status"] == "UNKNOWN_COMMIT"
     finally:
         g.close()
+
+
+def test_desktop_batch_bare_list_and_sleep_seconds(tmp_path):
+    from deskpilot.desktop_daemon import DesktopState
+
+    st = DesktopState(str(tmp_path))
+    try:
+        # Голый массив [...] и sleep с ключом "seconds" вместо "ms"
+        res = st.op_batch([{"action": "sleep", "seconds": 0.02, "dry_run": True}])
+        assert res["ok"] is True
+        assert res["results"][0]["slept_ms"] == 20
+
+        # Строка JSON с одним объектом шага
+        res2 = st.op_batch('[{"action": "sleep", "sec": 0.05, "dry_run": true}]')
+        assert res2["ok"] is True
+        assert res2["results"][0]["slept_ms"] == 50
+    finally:
+        st.close()

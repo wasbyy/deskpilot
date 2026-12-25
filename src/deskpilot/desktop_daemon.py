@@ -849,7 +849,14 @@ class DesktopState:
 
     def _exec_single_step(self, action: str, step: dict, step_dry: bool) -> dict:
         if action == "sleep":
-            ms = int(step.get("ms", 100))
+            if step.get("ms") is not None:
+                ms = int(step["ms"])
+            elif step.get("seconds") is not None:
+                ms = int(round(float(step["seconds"]) * 1000))
+            elif step.get("sec") is not None:
+                ms = int(round(float(step["sec"]) * 1000))
+            else:
+                ms = 100
             if not step_dry:
                 time.sleep(max(0, ms) / 1000.0)
             return {"ok": True, "slept_ms": ms, "dry_run": step_dry}
@@ -905,7 +912,16 @@ class DesktopState:
             return self.op_route_run({**step, "dry_run": step_dry})
         return {"ok": False, "error": f"Unknown batch action: {action}"}
 
-    def op_batch(self, body: dict) -> dict:
+    def op_batch(self, body: dict | list | str) -> dict:
+        if isinstance(body, str):
+            body = json.loads(body)
+        if isinstance(body, list):
+            body = {"steps": body}
+        if not isinstance(body, dict):
+            return {"ok": False, "error": "Invalid batch payload: expected JSON object or array of steps"}
+        raw_steps = body.get("steps") or []
+        if isinstance(raw_steps, dict):
+            raw_steps = [raw_steps]
         display_hint = body.get("display")
 
         def _cap():
@@ -955,7 +971,7 @@ class DesktopState:
             return compute_desktop_sig(fg)["sig"]
 
         return run_speculative_batch(
-            steps=body.get("steps") or [],
+            steps=raw_steps,
             execute_step=self._exec_single_step,
             capture_frame=_cap,
             ocr_fn=_ocr_fn,

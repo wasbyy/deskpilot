@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -263,9 +264,13 @@ class OcrWorker:
         self._backend_mode = (backend or os.environ.get("DESKPILOT_OCR_BACKEND", "auto")).strip().lower()
         self._engine_pref = (engine or os.environ.get("DESKPILOT_OCR_ENGINE", "openvino")).strip().lower()
         self._rec_lang = (rec_lang or os.environ.get("DESKPILOT_OCR_REC_LANG", "eslav")).strip().lower()
-        self.active_backend = "winrt"
         self._rapid_init_attempted = False
         self._init_lock = threading.Lock()
+        has_rapid = self._backend_mode != "winrt" and importlib.util.find_spec("rapidocr") is not None
+        self.active_backend = f"rapidocr:{self._engine_pref}" if has_rapid else "winrt"
+        if has_rapid:
+            # Фоновый прогрев: /health сразу отражает rapidocr, а первый /ocr проходит без задержки загрузки
+            threading.Thread(target=self._ensure_rapid, name="deskpilot-ocr-warmup", daemon=True).start()
 
     def _ensure_rapid(self) -> _RapidOcrEngine | None:
         if self._backend_mode == "winrt":
