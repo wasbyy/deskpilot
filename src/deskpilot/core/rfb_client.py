@@ -122,25 +122,36 @@ def decode_zrle_rect(raw_data: bytes, rw: int, rh: int, cpixel_size: int = 3) ->
 
             if subenc == 0:  # Raw CPIXEL
                 need = npix * cpixel_size
+                if pos + need > total:
+                    raise ValueError("Truncated ZRLE raw tile")
                 tile = np.frombuffer(mv[pos : pos + need], dtype=np.uint8).reshape((th, tw, cpixel_size))
                 out[ty : ty + th, tx : tx + tw] = tile[:, :, :3]
                 pos += need
             elif subenc == 1:  # Solid colour
+                if pos + cpixel_size > total:
+                    raise ValueError("Truncated ZRLE solid tile")
                 color = np.frombuffer(mv[pos : pos + cpixel_size], dtype=np.uint8)[:3]
                 pos += cpixel_size
                 out[ty : ty + th, tx : tx + tw] = color
             elif 2 <= subenc <= 16:  # Packed palette
                 pal_size = subenc
-                pal = np.frombuffer(mv[pos : pos + pal_size * cpixel_size], dtype=np.uint8).reshape((pal_size, cpixel_size))[:, :3]
-                pos += pal_size * cpixel_size
+                pal_bytes = pal_size * cpixel_size
+                if pos + pal_bytes > total:
+                    raise ValueError("Truncated ZRLE palette")
+                pal = np.frombuffer(mv[pos : pos + pal_bytes], dtype=np.uint8).reshape((pal_size, cpixel_size))[:, :3]
+                pos += pal_bytes
                 if pal_size == 2:
                     row_bytes = (tw + 7) // 8
+                    if pos + row_bytes * th > total:
+                        raise ValueError("Truncated ZRLE 1-bit palette tile")
                     raw_idx = np.frombuffer(mv[pos : pos + row_bytes * th], dtype=np.uint8).reshape((th, row_bytes))
                     pos += row_bytes * th
                     bits = np.unpackbits(raw_idx, axis=1)[:, :tw]
                     out[ty : ty + th, tx : tx + tw] = pal[bits]
                 elif pal_size <= 4:
                     row_bytes = (tw + 3) // 4
+                    if pos + row_bytes * th > total:
+                        raise ValueError("Truncated ZRLE 2-bit palette tile")
                     raw_idx = np.frombuffer(mv[pos : pos + row_bytes * th], dtype=np.uint8).reshape((th, row_bytes))
                     pos += row_bytes * th
                     idx = np.empty((th, row_bytes * 4), dtype=np.uint8)
@@ -151,6 +162,8 @@ def decode_zrle_rect(raw_data: bytes, rw: int, rh: int, cpixel_size: int = 3) ->
                     out[ty : ty + th, tx : tx + tw] = pal[idx[:, :tw]]
                 else:
                     row_bytes = (tw + 1) // 2
+                    if pos + row_bytes * th > total:
+                        raise ValueError("Truncated ZRLE 4-bit palette tile")
                     raw_idx = np.frombuffer(mv[pos : pos + row_bytes * th], dtype=np.uint8).reshape((th, row_bytes))
                     pos += row_bytes * th
                     idx = np.empty((th, row_bytes * 2), dtype=np.uint8)
@@ -161,10 +174,14 @@ def decode_zrle_rect(raw_data: bytes, rw: int, rh: int, cpixel_size: int = 3) ->
                 tile_flat = np.empty((npix, 3), dtype=np.uint8)
                 filled = 0
                 while filled < npix:
+                    if pos + cpixel_size > total:
+                        raise ValueError("Truncated ZRLE plain RLE pixel")
                     c0, c1, c2 = mv[pos], mv[pos + 1], mv[pos + 2]
                     pos += cpixel_size
                     run = 1
                     while True:
+                        if pos >= total:
+                            raise ValueError("Truncated ZRLE plain RLE run length")
                         b = mv[pos]
                         pos += 1
                         run += b
@@ -178,17 +195,26 @@ def decode_zrle_rect(raw_data: bytes, rw: int, rh: int, cpixel_size: int = 3) ->
                 out[ty : ty + th, tx : tx + tw] = tile_flat.reshape((th, tw, 3))
             elif 130 <= subenc <= 255:  # Palette RLE
                 pal_size = subenc - 128
-                pal = np.frombuffer(mv[pos : pos + pal_size * cpixel_size], dtype=np.uint8).reshape((pal_size, cpixel_size))[:, :3]
-                pos += pal_size * cpixel_size
+                pal_bytes = pal_size * cpixel_size
+                if pos + pal_bytes > total:
+                    raise ValueError("Truncated ZRLE RLE palette")
+                pal = np.frombuffer(mv[pos : pos + pal_bytes], dtype=np.uint8).reshape((pal_size, cpixel_size))[:, :3]
+                pos += pal_bytes
                 idxs = np.empty(npix, dtype=np.uint8)
                 filled = 0
                 while filled < npix:
+                    if pos >= total:
+                        raise ValueError("Truncated ZRLE palette RLE entry")
                     val = mv[pos]
                     pos += 1
                     pi = val & 0x7F
+                    if pi >= pal_size:
+                        raise ValueError(f"Invalid ZRLE palette index: {pi} >= {pal_size}")
                     if val & 0x80:
                         run = 1
                         while True:
+                            if pos >= total:
+                                raise ValueError("Truncated ZRLE palette RLE run length")
                             b = mv[pos]
                             pos += 1
                             run += b
@@ -421,21 +447,20 @@ class RfbClient:
         self._connected = True
         self._last_error = ""
 
-    def _apply_pending_resize(self, target_w: int, target_h: int) -> None:
+    def _apply_pending_resize(self) -> None:
         if self._pending_size is None:
             return
         pw, ph = self._pending_size
-        if target_w == pw and target_h == ph:
-            new_fb = np.zeros((ph, pw, 3), dtype=np.uint8)
-            if self._fb is not None:
-                ch = min(ph, self._fb.shape[0])
-                cw = min(pw, self._fb.shape[1])
-                new_fb[:ch, :cw] = self._fb[:ch, :cw]
-            self._fb = new_fb
-            self._width = pw
-            self._height = ph
-            self._pending_size = None
-            self._resize_seq += 1
+        new_fb = np.zeros((ph, pw, 3), dtype=np.uint8)
+        if self._fb is not None:
+            ch = min(ph, self._fb.shape[0])
+            cw = min(pw, self._fb.shape[1])
+            new_fb[:ch, :cw] = self._fb[:ch, :cw]
+        self._fb = new_fb
+        self._width = pw
+        self._height = ph
+        self._pending_size = None
+        self._resize_seq += 1
 
     def _handle_fb_update(self, s: socket.socket) -> None:
         _, n_rects = struct.unpack("!BH", _recvall(s, 3))
@@ -450,7 +475,7 @@ class RfbClient:
                 self.last_encoding = "raw"
                 arr = np.frombuffer(raw, dtype=np.uint8).reshape((rh, rw, 4))
                 with self._fb_lock:
-                    self._apply_pending_resize(rw, rh)
+                    self._apply_pending_resize()
                     if self._fb is not None and ry + rh <= self._height and rx + rw <= self._width:
                         self._fb[ry : ry + rh, rx : rx + rw] = arr[:, :, :3]
                 dirty.append((rx, ry, rw, rh))
@@ -462,7 +487,7 @@ class RfbClient:
                 raw_tiles = self._zrle_z.decompress(zbytes)
                 tile_bgr = decode_zrle_rect(raw_tiles, rw, rh, cpixel_size=3)
                 with self._fb_lock:
-                    self._apply_pending_resize(rw, rh)
+                    self._apply_pending_resize()
                     if self._fb is not None and ry + rh <= self._height and rx + rw <= self._width:
                         self._fb[ry : ry + rh, rx : rx + rw] = tile_bgr
                 dirty.append((rx, ry, rw, rh))
@@ -517,6 +542,10 @@ class RfbClient:
                 self._last_rects = dirty
                 if dirty:
                     self._dirty_ring.append((self._frame_seq, now, dirty))
+                cw, ch = self._pending_size if self._pending_size else (self._width, self._height)
+            if resized and self._continuous_supported and self.enable_continuous and cw > 0 and ch > 0:
+                self._send_enable_continuous(True, cw, ch)
+                self._continuous_active = True
             if dirty:
                 self._frame_ready.set()
 

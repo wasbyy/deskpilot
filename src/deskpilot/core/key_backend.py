@@ -65,7 +65,7 @@ class ShellKeyBackend:
                 # Обход потери первого Unicode keysym в Xvnc: кладём UTF-8 в буфер через xclip и вставляем Ctrl+V
                 quoted = shlex.quote(text)
                 cmds.append(
-                    f"(command -v xclip >/dev/null 2>&1 && printf %s {quoted} | xclip -selection clipboard && xdotool key --clearmodifiers ctrl+v) "
+                    f"(command -v xclip >/dev/null 2>&1 && printf %s {quoted} | xclip -selection clipboard -in >/dev/null 2>&1 && sleep 0.05 && xdotool key --clearmodifiers ctrl+v) "
                     f"|| xdotool type --delay {int(hold_ms)} --clearmodifiers -- {quoted}"
                 )
             else:

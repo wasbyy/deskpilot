@@ -184,7 +184,11 @@ class VncState:
             origin = (rx, ry)
         ocr_res = self.ocr.recognize_bgr(view, region=None, origin=origin, lang=body.get("lang") or "en", dpi=96)
         ocr_lines = ocr_res.get("lines") or []
-        ocr_boxes = [(int(ln["x"]), int(ln["y"]), int(ln["w"]), int(ln["h"])) for ln in ocr_lines if "x" in ln]
+        ocr_boxes = [
+            (int(ln["x"]), int(ln["y"]), int(ln["w"]), int(ln["h"]))
+            for ln in ocr_lines
+            if "x" in ln and len(ln.get("text", "").strip()) >= 2
+        ]
         icons, icon_ms = detect_icons_bgr(view, ocr_boxes=ocr_boxes, origin=origin, ov_detector=self.ov_detector)
         som_out = body.get("som_out") or (os.path.join(self.cache_dir, "ground_som.png") if body.get("with_som", False) else None)
         zoom_reg = parse_region(body.get("zoom_region", ""), view.shape[1], view.shape[0])
@@ -613,8 +617,8 @@ class VncState:
             frame, _, _, _, _ = self.get_frame()
             return frame, (0, 0), 48
 
-        def _ocr_fn(img, reg, origin):
-            return self.ocr.recognize_bgr(img, region=reg, origin=origin, lang="en", dpi=96)
+        def _ocr_fn(img, reg, origin, lang: str = ""):
+            return self.ocr.recognize_bgr(img, region=reg, origin=origin, lang=lang or "en", dpi=96)
 
         def _env():
             meta = self.rfb.get_meta()
@@ -637,7 +641,7 @@ class VncState:
             state_graph=self.graph,
             stop_on_error=bool(body.get("stop_on_error", True)),
             global_dry=bool(body.get("dry_run", False)),
-            abort_on_jump=bool(body.get("abort_on_screen_jump", False)),
+            abort_on_jump=bool(body.get("abort_on_screen_jump") or body.get("abort_on_unexpected_change") or False),
             jump_threshold=float(body.get("jump_threshold", 0.20)),
         )
 

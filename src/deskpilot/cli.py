@@ -62,19 +62,29 @@ def main(argv: list[str] | None = None) -> None:
     p_desk.add_argument("--name", default="")
     p_desk.add_argument("--threshold", type=float, default=0.85)
     p_desk.add_argument("--index", type=int, default=0)
-    p_desk.add_argument("--x", type=int, default=0)
-    p_desk.add_argument("--y", type=int, default=0)
-    p_desk.add_argument("--x2", type=int, default=0)
-    p_desk.add_argument("--y2", type=int, default=0)
+    p_desk.add_argument("--x", type=int, default=None)
+    p_desk.add_argument("--y", type=int, default=None)
+    p_desk.add_argument("--x2", type=int, default=None)
+    p_desk.add_argument("--y2", type=int, default=None)
     p_desk.add_argument("--button", type=int, default=1)
     p_desk.add_argument("--double", action="store_true")
     p_desk.add_argument("--delta", type=int, default=0)
     p_desk.add_argument("--text", default="")
     p_desk.add_argument("--sequence", default="")
-    p_desk.add_argument("--stable-sec", type=float, default=2.0)
+    p_desk.add_argument("--stable-sec", type=float, default=None)
     p_desk.add_argument("--timeout-sec", type=float, default=30.0)
     p_desk.add_argument("--max-depth", type=int, default=6)
     p_desk.add_argument("--max-nodes", type=int, default=120)
+    p_desk.add_argument("--max-elements", type=int, default=120)
+    p_desk.add_argument("--with-som", action="store_true")
+    p_desk.add_argument("--som-out", default="")
+    p_desk.add_argument("--zoom-region", default="")
+    p_desk.add_argument("--no-incremental", action="store_true")
+    p_desk.add_argument("--ignore-stale", action="store_true")
+    p_desk.add_argument("--abort-on-jump", action="store_true")
+    p_desk.add_argument("--jump-threshold", type=float, default=0.25)
+    p_desk.add_argument("--batch-id", default="")
+    p_desk.add_argument("--limit", type=int, default=50)
     p_desk.add_argument("--diff-only", action="store_true")
     p_desk.add_argument("--skip-ocr", action="store_true")
     p_desk.add_argument("--all-monitors", action="store_true")
@@ -106,8 +116,20 @@ def main(argv: list[str] | None = None) -> None:
     p_vnc.add_argument("--delta", type=int, default=0)
     p_vnc.add_argument("--text", default="")
     p_vnc.add_argument("--sequence", default="")
-    p_vnc.add_argument("--stable-sec", type=float, default=2.0)
+    p_vnc.add_argument("--stable-sec", type=float, default=None)
     p_vnc.add_argument("--timeout-sec", type=float, default=30.0)
+    p_vnc.add_argument("--max-elements", type=int, default=120)
+    p_vnc.add_argument("--with-som", action="store_true")
+    p_vnc.add_argument("--som-out", default="")
+    p_vnc.add_argument("--zoom-region", default="")
+    p_vnc.add_argument("--no-incremental", action="store_true")
+    p_vnc.add_argument("--ignore-stale", action="store_true")
+    p_vnc.add_argument("--abort-on-jump", action="store_true")
+    p_vnc.add_argument("--jump-threshold", type=float, default=0.20)
+    p_vnc.add_argument("--sync-fence", action="store_true")
+    p_vnc.add_argument("--clipboard-op", choices=["get", "set"], default="get")
+    p_vnc.add_argument("--batch-id", default="")
+    p_vnc.add_argument("--limit", type=int, default=50)
     p_vnc.add_argument("--diff-only", action="store_true")
     p_vnc.add_argument("--skip-ocr", action="store_true")
     p_vnc.add_argument("--dry-run", action="store_true")
@@ -153,15 +175,25 @@ def main(argv: list[str] | None = None) -> None:
             _print(c.post("/scope", body) if body else c.get("/scope"))
         elif op == "batch":
             data = _load_json_arg(args.raw_json, args.file_path)
-            payload = {"steps": data, "dry_run": args.dry_run, "stop_on_error": True} if isinstance(data, list) else data
+            if isinstance(data, list):
+                payload = {"steps": data, "stop_on_error": True}
+            elif isinstance(data, dict):
+                payload = {"steps": [data], "stop_on_error": True} if "steps" not in data else dict(data)
+            else:
+                _print({"ok": False, "error": "Invalid batch JSON: expected object or array of steps"})
+                return
             if args.dry_run:
                 payload["dry_run"] = True
+            if args.abort_on_jump:
+                payload["abort_on_unexpected_change"] = True
+            if args.jump_threshold is not None:
+                payload["jump_threshold"] = args.jump_threshold
             _print(c.post("/batch", payload))
         elif op == "route-save":
             route = _load_json_arg(args.raw_json, args.file_path)
             _print(c.post("/route/save", {"name": args.name, "route": route}))
         elif op == "route-run":
-            _print(c.post("/route/run", {"name": args.name, "dry_run": args.dry_run}))
+            _print(c.post("/route/run", {"name": args.name, "dry_run": args.dry_run, "ignore_stale": args.ignore_stale}))
         elif op in ("save-icon", "find-icon", "click-icon"):
             sub_op = op.split("-", 1)[0]
             _print(c.post(f"/icon/{sub_op}", {"name": args.name, "display": args.display, "region": args.region, "threshold": args.threshold, "index": args.index, "button": args.button, "double": args.double, "dry_run": args.dry_run}))
@@ -213,10 +245,16 @@ def main(argv: list[str] | None = None) -> None:
                 "delta": args.delta,
                 "text": args.text,
                 "sequence": args.sequence,
-                "stable_sec": args.stable_sec,
                 "timeout_sec": args.timeout_sec,
                 "max_depth": args.max_depth,
                 "max_nodes": args.max_nodes,
+                "max_elements": args.max_elements,
+                "with_som": args.with_som,
+                "som_out": args.som_out,
+                "zoom_region": args.zoom_region,
+                "incremental": not args.no_incremental,
+                "batch_id": args.batch_id or None,
+                "limit": args.limit,
                 "diff_only": args.diff_only,
                 "skip_ocr": args.skip_ocr,
                 "all_monitors": args.all_monitors,
@@ -225,6 +263,8 @@ def main(argv: list[str] | None = None) -> None:
                 "no_pattern": args.no_pattern,
                 "dry_run": args.dry_run,
             }
+            if args.stable_sec is not None:
+                payload["stable_sec"] = args.stable_sec
             _print(c.post(ep, payload))
         return
 
@@ -235,15 +275,25 @@ def main(argv: list[str] | None = None) -> None:
             _print(c.get("/health"))
         elif op == "batch":
             data = _load_json_arg(args.raw_json, args.file_path)
-            payload = {"steps": data, "dry_run": args.dry_run, "stop_on_error": True} if isinstance(data, list) else data
+            if isinstance(data, list):
+                payload = {"steps": data, "stop_on_error": True}
+            elif isinstance(data, dict):
+                payload = {"steps": [data], "stop_on_error": True} if "steps" not in data else dict(data)
+            else:
+                _print({"ok": False, "error": "Invalid batch JSON: expected object or array of steps"})
+                return
             if args.dry_run:
                 payload["dry_run"] = True
+            if args.abort_on_jump:
+                payload["abort_on_screen_jump"] = True
+            if args.jump_threshold is not None:
+                payload["jump_threshold"] = args.jump_threshold
             _print(c.post("/batch", payload))
         elif op == "route-save":
             route = _load_json_arg(args.raw_json, args.file_path)
             _print(c.post("/route/save", {"name": args.name, "route": route}))
         elif op == "route-run":
-            _print(c.post("/route/run", {"name": args.name, "dry_run": args.dry_run}))
+            _print(c.post("/route/run", {"name": args.name, "dry_run": args.dry_run, "ignore_stale": args.ignore_stale}))
         elif op in ("save-icon", "find-icon", "click-icon"):
             sub_op = op.split("-", 1)[0]
             _print(c.post(f"/icon/{sub_op}", {"name": args.name, "region": args.region, "threshold": args.threshold, "index": args.index, "button": args.button, "double": args.double, "dry_run": args.dry_run}))
@@ -280,12 +330,22 @@ def main(argv: list[str] | None = None) -> None:
                 "delta": args.delta,
                 "text": args.text,
                 "sequence": args.sequence,
-                "stable_sec": args.stable_sec,
                 "timeout_sec": args.timeout_sec,
+                "max_elements": args.max_elements,
+                "with_som": args.with_som,
+                "som_out": args.som_out,
+                "zoom_region": args.zoom_region,
+                "incremental": not args.no_incremental,
+                "sync_fence": args.sync_fence,
+                "op": args.clipboard_op,
+                "batch_id": args.batch_id or None,
+                "limit": args.limit,
                 "diff_only": args.diff_only,
                 "skip_ocr": args.skip_ocr,
                 "dry_run": args.dry_run,
             }
+            if args.stable_sec is not None:
+                payload["stable_sec"] = args.stable_sec
             _print(c.post(ep, payload))
 
 

@@ -2,6 +2,22 @@
 
 All notable changes to DeskPilot are documented here.
 
+## [Unreleased]
+
+### Fixed
+- **Mixed `ctypes` `RECT` collision breaking `PrintWindow`:** unified `win_capture.py` on `wintypes.RECT` to match `uia_worker.py`'s `GetWindowRect.argtypes` signature (fixes `TypeError: expected LP_RECT` on occluded window capture when COM UIA is active).
+- **Horizontal word-to-line merge in `RapidOCR`:** merges adjacent PP-OCRv5 word boxes on the same baseline (while preserving separated toolbar icons) so multi-word `click-text`/`wait-text` queries match reliably (reduced live 96 DPI dark canvas strict CER from `43.8%` word-fragment mismatch to **`2.92%`** and raised bbox hit to **`100.0%`**).
+- **RFB multi-rect resize & continuous updates:** `_apply_pending_resize()` applies pending `-223`/`-308` resizes on the first pixel rectangle (even multi-rect frames), re-arms `ContinuousUpdates` to the new dimensions, and validates ZRLE tile/RLE bounds strictly.
+- **Real Win32 modal guard & COM fallback:** `check_modal` now detects owned windows whose owner is disabled (`.ShowDialog()`, WPF, Qt, MFC); `UiaWorker.call()` falls back to the PowerShell worker on unexpected COM failures.
+- **Incremental OCR border expansion:** `recognize_incremental()` expands dirty regions to cover intersected previous lines completely instead of splitting long labels across patch edges.
+- **Speculative batch safety & `DaemonClient` idempotency:** guards non-`dict` step entries (`INVALID_STEP`), always captures a failure evidence crop even without `pre`/`post`/`settle`, supports early `settle` exit on cheap `post` guards, forwards `lang` to `ocr_crop`, and prevents mutating `POST` auto-retries on freshly opened connections.
+- **CLI, MCP, and coordinate validation:** exposed `--with-som`, `--zoom-region`, `--max-elements`, `--no-incremental`, `--ignore-stale`, `--abort-on-jump`, `--jump-threshold`, `--sync-fence`, `--clipboard-op`, `--batch-id`, and `--limit` in `cli.py`, aligned `mcp_server.py` tool schemas, and added explicit missing-coordinate checks in `desktop_daemon.py`.
+- **Shell `xclip` safety:** redirects `xclip -in` stdout/stderr to `/dev/null` with a 50 ms settle before `ctrl+v`.
+
+### Added
+- **Complex 5-phase live quality benchmark (`benchmarks/complex_app.ps1`, `benchmarks/run_complex_quality_bench.py`)** and 20-card multi-category RU+EN vision suite (`1.98%` strict CER, `100.0%` BBox, `100.0%` icon hit across 40 icons).
+- **9 new regression tests** in `tests/test_audit_regressions.py` (**33 total** passing).
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

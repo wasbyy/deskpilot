@@ -24,7 +24,7 @@ BI_RGB = 0
 DIB_RGB_COLORS = 0
 PW_RENDERFULLCONTENT = 0x00000002
 
-user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
 user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
 user32.PrintWindow.restype = wintypes.BOOL
@@ -32,20 +32,11 @@ user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
 
 
-class RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", wintypes.LONG),
-        ("top", wintypes.LONG),
-        ("right", wintypes.LONG),
-        ("bottom", wintypes.LONG),
-    ]
-
-
 class MONITORINFOEXW(ctypes.Structure):
     _fields_ = [
         ("cbSize", wintypes.DWORD),
-        ("rcMonitor", RECT),
-        ("rcWork", RECT),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
         ("dwFlags", wintypes.DWORD),
         ("szDevice", wintypes.WCHAR * 32),
     ]
@@ -72,7 +63,7 @@ class BITMAPINFO(ctypes.Structure):
 
 
 _MonitorEnumProc = ctypes.WINFUNCTYPE(
-    wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(RECT), wintypes.LPARAM
+    wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
 )
 
 
@@ -254,7 +245,7 @@ def capture_window_bgr(hwnd: int) -> tuple[np.ndarray, tuple[int, int, int, int]
     h_ptr = wintypes.HWND(int(hwnd))
     if not h_ptr or user32.IsIconic(h_ptr):
         raise ValueError(f"Window {hwnd} is invalid or minimized")
-    rc = RECT()
+    rc = wintypes.RECT()
     if not user32.GetWindowRect(h_ptr, ctypes.byref(rc)):
         raise RuntimeError(f"GetWindowRect failed for hwnd={hwnd}")
     x, y = int(rc.left), int(rc.top)

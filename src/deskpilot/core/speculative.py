@@ -82,6 +82,46 @@ def _eval_rel_region(region_spec: str, frame_w: int, frame_h: int) -> tuple[int,
     return None
 
 
+def _call_ocr(ocr_fn: Callable, img: np.ndarray, reg: tuple[int, int, int, int] | None, origin: tuple[int, int], lang: str = "") -> dict:
+    if lang:
+        try:
+            return ocr_fn(img, reg, origin, lang)
+        except TypeError:
+            pass
+    return ocr_fn(img, reg, origin)
+
+
+def _check_cheap_post_ready(
+    post: dict,
+    get_win_title: Callable[[], str] | None,
+    check_uia: Callable[[dict], dict] | None,
+    get_clipboard: Callable[[], str] | None,
+) -> bool:
+    if not post:
+        return False
+    # Если заданы визуальные условия, досрочный выход из settle небезопасен
+    if post.get("roi_diff") or post.get("ocr_crop"):
+        return False
+    has_cheap = False
+    if post.get("win_title_re") and get_win_title is not None:
+        has_cheap = True
+        if not re.search(str(post["win_title_re"]), get_win_title(), re.IGNORECASE):
+            return False
+    if post.get("uia_exists") and check_uia is not None:
+        has_cheap = True
+        if not check_uia(post["uia_exists"]).get("ok"):
+            return False
+    if post.get("uia_gone") and check_uia is not None:
+        has_cheap = True
+        if check_uia(post["uia_gone"]).get("ok"):
+            return False
+    if post.get("clipboard_re") and get_clipboard is not None:
+        has_cheap = True
+        if not re.search(str(post["clipboard_re"]), get_clipboard(), re.IGNORECASE):
+            return False
+    return has_cheap
+
+
 def _save_evidence_crop(
     frame_bgr: np.ndarray | None,
     out_path: str,
@@ -139,7 +179,7 @@ def run_speculative_batch(
     baseline_origin: tuple[int, int] = (0, 0)
     baseline_ign = 48
 
-    if abort_on_jump or any(s.get("pre") or s.get("post") or s.get("settle") for s in steps):
+    if abort_on_jump or any(isinstance(s, dict) and (s.get("pre") or s.get("post") or s.get("settle")) for s in steps):
         try:
             baseline_frame, baseline_origin, baseline_ign = capture_frame()
         except Exception:
@@ -174,7 +214,10 @@ def run_speculative_batch(
                 sig_now = None
         env["state_sig"] = sig_now
         env["modal_detected"] = bool(violated_guard.get("kind") == "no_modal" or env.get("modal_detected"))
-        remaining_ids = [str(steps[j].get("id") or f"s{j}") for j in range(step_idx, len(steps))]
+        remaining_ids = [
+            str(steps[j].get("id") or f"s{j}") if isinstance(steps[j], dict) else f"s{j}"
+            for j in range(step_idx, len(steps))
+        ]
         return {
             "status": status,
             "batch_id": batch_id,
@@ -200,6 +243,22 @@ def run_speculative_batch(
     recovery_packet: dict | None = None
 
     for i, step in enumerate(steps):
+        if not isinstance(step, dict):
+            cur_f, cur_o = baseline_frame, baseline_origin
+            if cur_f is None:
+                try:
+                    cur_f, cur_o, _ = capture_frame()
+                except Exception:
+                    pass
+            violated = {"phase": "pre", "kind": "invalid_step", "expected": "dict", "actual": type(step).__name__}
+            recovery_packet = _build_recovery(
+                "INVALID_STEP", i, f"s{i}", "", "readonly", False, violated, None, cur_f, cur_o, "fix_step_json_object"
+            )
+            results.append({"step": i, "id": f"s{i}", "action": "", "ok": False, "code": "INVALID_STEP", "error": "Step must be a JSON object"})
+            ok_all = False
+            if stop_on_error:
+                break
+            continue
         action = str(step.get("action") or step.get("op") or "").lower().replace("-", "_")
         step_id = str(step.get("id") or f"s{i}")
         step_dry = global_dry or bool(step.get("dry_run", False))
@@ -300,7 +359,7 @@ def run_speculative_batch(
                 oc = pre["ocr_crop"]
                 fh, fw = pre_frame.shape[:2]
                 reg = _eval_rel_region(oc.get("region", ""), fw, fh)
-                ores = ocr_fn(pre_frame, reg, pre_origin)
+                ores = _call_ocr(ocr_fn, pre_frame, reg, pre_origin, str(oc.get("lang") or ""))
                 _, cnt = filter_ocr_lines(ores.get("lines"), find_re=str(oc.get("match_re") or ""))
                 if cnt == 0:
                     guard_fail = {"phase": "pre", "kind": "ocr_crop", "expected": oc.get("match_re"), "actual": "no_match"}
@@ -381,6 +440,8 @@ def run_speculative_batch(
                     dr_s = extract_dirty_tiles(prev_sf, cur_sf, ignore_bottom_px=pre_ign)
                     prev_sf = cur_sf
                     after_frame = cur_sf
+                    if _check_cheap_post_ready(post, get_win_title, check_uia, get_clipboard):
+                        break
                     if dr_s["only_caret_or_noise"]:
                         if quiet_since is None:
                             quiet_since = time.perf_counter()
@@ -432,7 +493,7 @@ def run_speculative_batch(
                     oc = post["ocr_crop"]
                     fh, fw = after_frame.shape[:2]
                     reg = _eval_rel_region(oc.get("region", ""), fw, fh)
-                    ores = ocr_fn(after_frame, reg, pre_origin)
+                    ores = _call_ocr(ocr_fn, after_frame, reg, pre_origin, str(oc.get("lang") or ""))
                     _, cnt = filter_ocr_lines(ores.get("lines"), find_re=str(oc.get("match_re") or ""))
                     if cnt == 0:
                         last_guard = {"phase": "post", "kind": "ocr_crop", "expected": oc.get("match_re"), "actual": "no_match"}
@@ -459,6 +520,11 @@ def run_speculative_batch(
                 baseline_origin = pre_origin
                 baseline_ign = pre_ign
         else:
+            if after_frame is None:
+                try:
+                    after_frame, pre_origin, pre_ign = capture_frame()
+                except Exception:
+                    pass
             status_code = "UNKNOWN_COMMIT" if (effect == "irreversible" and dispatched) else "POST_FAILED"
             if wal_id and state_graph is not None:
                 state_graph.update_wal_status(wal_id, status_code, detail=str(last_guard or last_r.get("error") or ""))

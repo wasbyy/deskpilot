@@ -17,6 +17,13 @@ from deskpilot.core.win_capture import extract_dirty_tiles
 CREATE_NO_WINDOW = 0x08000000
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
 def _preprocess_for_ocr(
     crop_bgr: np.ndarray,
     dpi: int = 96,
@@ -42,6 +49,75 @@ def _preprocess_for_ocr(
         pad = 8
         img = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
     return img, scale, pad
+
+
+def _merge_boxes_into_lines(lines: list[dict]) -> list[dict]:
+    """Merge horizontally adjacent PP-OCR word boxes on the same baseline into full UI lines."""
+    if len(lines) <= 1:
+        return list(lines)
+    ordered = sorted(lines, key=lambda item: (item["y"], item["x"]))
+    rows: list[list[dict]] = []
+    for box in ordered:
+        by1, by2 = int(box["y"]), int(box["y"]) + int(box["h"])
+        bh = max(1, int(box["h"]))
+        placed = False
+        for row in rows:
+            ref = row[-1]
+            ry1, ry2 = int(ref["y"]), int(ref["y"]) + int(ref["h"])
+            rh = max(1, int(ref["h"]))
+            overlap = min(ry2, by2) - max(ry1, by1)
+            min_h = min(rh, bh)
+            max_h = max(rh, bh)
+            if overlap >= 0.50 * min_h and (max_h / float(min_h)) <= 1.7:
+                row.append(box)
+                placed = True
+                break
+        if not placed:
+            rows.append([box])
+
+    merged_out: list[dict] = []
+    for row in rows:
+        row.sort(key=lambda item: item["x"])
+        cur = dict(row[0])
+        for nxt in row[1:]:
+            ax1, ay1, aw, ah = int(cur["x"]), int(cur["y"]), int(cur["w"]), int(cur["h"])
+            ax2, ay2 = ax1 + aw, ay1 + ah
+            bx1, by1, bw, bh = int(nxt["x"]), int(nxt["y"]), int(nxt["w"]), int(nxt["h"])
+            bx2, by2 = bx1 + bw, by1 + bh
+            min_h = max(1, min(ah, bh))
+            max_h = max(ah, bh)
+            overlap = min(ay2, by2) - max(ay1, by1)
+            gap = bx1 - ax2
+            a_txt = str(cur.get("text", "")).strip()
+            b_txt = str(nxt.get("text", "")).strip()
+            can_merge = (
+                overlap >= 0.50 * min_h
+                and (max_h / float(min_h)) <= 1.7
+                and (-0.4 * min(aw, bw)) <= gap <= max(8.0, 0.55 * min_h)
+            )
+            # Не склеиваем соседние одиночные иконки на панели инструментов
+            if can_merge and len(a_txt) == 1 and len(b_txt) == 1 and gap > 0.25 * min_h:
+                can_merge = False
+            if can_merge:
+                nx1, ny1 = min(ax1, bx1), min(ay1, by1)
+                nx2, ny2 = max(ax2, bx2), max(ay2, by2)
+                nw, nh = max(1, nx2 - nx1), max(1, ny2 - ny1)
+                cur = {
+                    "text": f"{a_txt} {b_txt}".strip(),
+                    "x": nx1,
+                    "y": ny1,
+                    "w": nw,
+                    "h": nh,
+                    "cx": nx1 + nw // 2,
+                    "cy": ny1 + nh // 2,
+                    "score": round(min(float(cur.get("score", 1.0)), float(nxt.get("score", 1.0))), 4),
+                }
+            else:
+                merged_out.append(cur)
+                cur = dict(nxt)
+        merged_out.append(cur)
+    merged_out.sort(key=lambda item: (item["y"], item["x"]))
+    return merged_out
 
 
 def _boxes_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
@@ -242,7 +318,7 @@ class _RapidOcrEngine:
                         "score": round(sc, 4),
                     }
                 )
-        lines.sort(key=lambda item: (item["y"], item["x"]))
+        lines = _merge_boxes_into_lines(lines)
         return {"ok": True, "lines": lines, "error": None, "engine_ms": eng_ms, "scale": scale}
 
 
@@ -256,6 +332,7 @@ class OcrWorker:
         backend: str | None = None,
         engine: str | None = None,
         rec_lang: str | None = None,
+        warmup: bool | None = None,
     ):
         self.temp_dir = temp_dir
         os.makedirs(self.temp_dir, exist_ok=True)
@@ -267,8 +344,9 @@ class OcrWorker:
         self._rapid_init_attempted = False
         self._init_lock = threading.Lock()
         has_rapid = self._backend_mode != "winrt" and importlib.util.find_spec("rapidocr") is not None
+        do_warmup = _env_flag("DESKPILOT_OCR_WARMUP", True) if warmup is None else bool(warmup)
         self.active_backend = f"rapidocr:{self._engine_pref}" if has_rapid else "winrt"
-        if has_rapid:
+        if has_rapid and do_warmup:
             # Фоновый прогрев: /health сразу отражает rapidocr, а первый /ocr проходит без задержки загрузки
             threading.Thread(target=self._ensure_rapid, name="deskpilot-ocr-warmup", daemon=True).start()
 
@@ -375,8 +453,28 @@ class OcrWorker:
 
         rx = max(0, ux - pad_px)
         ry = max(0, uy - pad_px)
-        rw = min(w - rx, uw + pad_px * 2)
-        rh = min(h - ry, uh + pad_px * 2)
+        rx2 = min(w, ux + uw + pad_px)
+        ry2 = min(h, uy + uh + pad_px)
+        # Расширяем патч до границ всех пересекающихся строк, чтобы не разрезать длинные подписи
+        expanded = True
+        while expanded:
+            expanded = False
+            abs_patch = (ox + rx, oy + ry, rx2 - rx, ry2 - ry)
+            for ln in prev_lines:
+                lx = int(ln.get("x", ln["cx"] - 4))
+                ly = int(ln.get("y", ln["cy"] - 4))
+                lw = int(ln.get("w", 8))
+                lh = int(ln.get("h", 8))
+                if _boxes_iou((lx, ly, lw, lh), abs_patch) > 0.0:
+                    nx1 = max(0, min(rx, lx - ox))
+                    ny1 = max(0, min(ry, ly - oy))
+                    nx2 = min(w, max(rx2, lx + lw - ox))
+                    ny2 = min(h, max(ry2, ly + lh - oy))
+                    if nx1 != rx or ny1 != ry or nx2 != rx2 or ny2 != ry2:
+                        rx, ry, rx2, ry2 = nx1, ny1, nx2, ny2
+                        expanded = True
+        rw = max(1, rx2 - rx)
+        rh = max(1, ry2 - ry)
         if (rw * rh) / float(max(1, w * h)) >= max_dirty_ratio:
             res = self.recognize_bgr(cur_bgr, region=None, origin=origin, lang=lang, dpi=dpi)
             res["incremental"] = False

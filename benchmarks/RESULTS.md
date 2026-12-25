@@ -12,6 +12,7 @@ Reproduce both suites anytime:
 ```powershell
 python benchmarks/run_primitives_bench.py
 python benchmarks/run_v2_verification.py
+python benchmarks/run_complex_quality_bench.py
 ```
 
 ---
@@ -86,7 +87,38 @@ Raw output saved in [`primitives_results.json`](primitives_results.json).
 
 ---
 
-## 4. When NOT to Use DeskPilot (Web Search Comparison)
+## 4. Complex 5-Phase Live Workbench & 20-Card Vision Benchmark (`benchmarks/complex_quality_results.json`)
+
+Added after an end-to-end audit to test harder real-world scenarios on the `right` monitor (`1080×1920 @ 100%`) plus a broader 5-category bilingual vision suite (`20` cards, `100` RU+EN lines, `40` textless icons).
+
+### 4a. 20-Card Multi-Category Vision Suite (`96/175 DPI`, Light/Dark, Dense Tables, Codes & Punctuation)
+
+| Backend | `strict_CER` | `folded_CER` | `Click-in-BBox` | Icon Hit (`40` icons) | `p50` | `p95` |
+|---|---:|---:|---:|---:|---:|---:|
+| `WinRT` (`en`) | 47.73% | 35.13% | 84.0% | 100.0% | 21.06 ms | 28.93 ms |
+| `WinRT` (`ru`) | 25.44% | 24.01% | 85.0% | 100.0% | 21.75 ms | 27.04 ms |
+| **`RapidOCR` (`eslav` `PP-OCRv5`, OpenVINO)** | **1.98%** | **1.73%** | **100.0%** | **100.0%** | 166.15 ms | 220.96 ms |
+
+Per-category `RapidOCR` breakdown (`strict_CER` / `BBox` / `p50`):
+- `96dpi_light`: **1.00%** / **100.0%** / 166.0 ms
+- `96dpi_dark`: **0.56%** / **100.0%** / 163.6 ms
+- `175dpi_mixed`: **0.58%** (`0.29%` folded) / **100.0%** / 169.4 ms
+- `dense_table_96dpi`: **4.62%** (`3.85%` folded) / **100.0%** / 182.6 ms
+- `codes_punctuation_dark`: **2.00%** / **100.0%** / 168.0 ms
+
+### 4b. Live 5-Phase Workbench (`benchmarks/complex_app.ps1`, Ground-Truth App Log)
+
+| Phase | Check | Result |
+|---|---|---|
+| 1. Mixed RU+EN UIA batch | 4 fields (`ООО «Вектор-М»`, `INV-2026/09-№42`, etc.) + checkbox, 0 screenshots | **`ok: true`**, **351 ms**, **0** cursor fence violations |
+| 2. Real WinForms modal dialog | `ShowDialog()` popup caught mid-batch by `GW_OWNER` + `!IsWindowEnabled` | **`MODAL_BLOCKED`**, `dispatched: false`, crop saved, modal confirmed |
+| 3. Occluded window + shifted dark route | `PrintWindow` OCR under occluding window + `route-run` after `+85,+60` shift & dark theme | **`marker recalled: true`**, **`route ok: true`** (`strategy: ocr`) |
+| 4a. Live 96 DPI dark ClearType canvas OCR | `RapidOCR` (with horizontal word-to-line merge) vs `WinRT ru` vs `WinRT en` | **2.92% CER / 100.0% BBox / 3/3 icons** (252 ms) vs `8.76%` (`WinRT ru`) / `42.34%` (`WinRT en`) |
+| 4b. Spinner settle + template-free `ground` | `wait-stable` over 700 ms animation → `ground` locates new green checkmark → click | **`STABLE`** (1,341 ms), **found & clicked** (`ground: 357 ms`), **`WORKBENCH_DONE: 100%`** |
+
+---
+
+## 5. When NOT to Use DeskPilot (Web Search Comparison)
 
 On a multi-page e-commerce lookup (switching delivery address + opening 3 product cards, same fast model):
 

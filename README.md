@@ -82,6 +82,8 @@ Measured locally on an **Intel Core Ultra 5 125H** laptop (**no NVIDIA GPU**, 3 
 | **Windows UIA tree read** | 82.0 ms *(v0.1 PowerShell)* | **35.0 ms** *(COM MTA)* | **2.34× faster** (`<1 ms` window list) |
 | **Form batch overhead** *(excl. 1.2 s app timer)* | 785 ms *(7 steps)* | **439 ms** *(8 steps)* | **1.79× lower overhead** |
 | **OCR smoke suite** *(RU+EN, 96/175%, dark/light)* | 34.01% CER / 66.7% BBox *(WinRT en)* | **4.76% CER / 100.0% BBox** *(RapidOCR OV)* | **7.1× fewer errors** *(100% icon hit)* |
+| **20-card RU+EN vision suite** *(100 lines, 40 icons)* | 47.73% CER *(WinRT en)* / 25.44% *(ru)* | **1.98% CER / 100% BBox / 100% icons** | **166 ms p50** *(2.92% on live dark canvas)* |
+| **5-phase live workbench** *(modal, occluded, shift, canvas)* | Fragile blind clicks | **All 5 phases passed (`100%`)** | Zero fence violations |
 | **VNC `1665×986` full frame** *(mock RFB)* | 6.57 MB *(Raw)* | **74.8 KB** *(ZRLE lossless)* | **87.7× smaller** |
 | **Mid-batch stress test** *(modal / irreversible)* | Blind batch | **10/10 blocked / 0 false retries** | Safe failure stop |
 

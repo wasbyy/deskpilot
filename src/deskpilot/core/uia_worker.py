@@ -122,6 +122,7 @@ _WM_GETOBJECT = 0x003D
 _OBJID_CLIENT = -4
 _SMTO_ABORTIFHUNG = 0x0002
 _BM_CLICK = 0x00F5
+_GW_OWNER = 4
 
 
 def _init_win32_apis():
@@ -162,6 +163,10 @@ def _init_win32_apis():
     user32.SendMessageTimeoutW.restype = ctypes.c_size_t
     user32.GetForegroundWindow.argtypes = []
     user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    user32.IsWindowEnabled.argtypes = [wintypes.HWND]
+    user32.IsWindowEnabled.restype = wintypes.BOOL
     return user32, ole32
 
 
@@ -529,11 +534,18 @@ class _ComUiaThread:
                 if w["minimized"]:
                     continue
                 is_dlg = w["class"] == "#32770"
+                # Канонический Win32 признак модального окна (.ShowDialog(), WPF, Qt, MFC): владелец видим, но заблокирован
+                owned_disabled_owner = False
+                owner = int(user32.GetWindow(wintypes.HWND(int(w["hwnd"])), _GW_OWNER) or 0)
+                if owner:
+                    owner_ptr = wintypes.HWND(owner)
+                    if bool(user32.IsWindowVisible(owner_ptr)) and not bool(user32.IsWindowEnabled(owner_ptr)):
+                        owned_disabled_owner = True
                 same_proc_popup = owner_pid > 0 and w["pid"] == owner_pid and (
-                    w["class"] in ("#32770", "WindowsForms10.Window.8.app.0")
+                    (w["class"] == "#32770" or w["class"].startswith("WindowsForms10.Window."))
                     and bool(re.search(r"confirm|error|warning|alert|подтверд|ошибк|вниман", w["title"], re.I))
                 )
-                if is_dlg or same_proc_popup:
+                if is_dlg or owned_disabled_owner or same_proc_popup:
                     modals.append(w)
             return {
                 "ok": True,
@@ -825,7 +837,7 @@ class UiaWorker:
             err = str(res.get("error") or "")
             if err in ("Element not found", "Window not found") or "out of range" in err:
                 return res
-            return res
+            return self._ps1.call(cmd, **kwargs)
         if cmd in ("check_modal", "foreground"):
             return {"ok": True, "modal_detected": False, "modals": [], "hwnd": 0, "title": "", "class": ""}
         return self._ps1.call(cmd, **kwargs)

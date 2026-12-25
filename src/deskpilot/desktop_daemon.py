@@ -331,7 +331,11 @@ class DesktopState:
             ocr_lines = ocr_res.get("lines") or []
             ocr_backend = ocr_res.get("backend", ocr_backend)
 
-        text_boxes = [(int(ln["x"]), int(ln["y"]), int(ln["w"]), int(ln["h"])) for ln in ocr_lines if "x" in ln]
+        text_boxes = [
+            (int(ln["x"]), int(ln["y"]), int(ln["w"]), int(ln["h"]))
+            for ln in ocr_lines
+            if "x" in ln and len(ln.get("text", "").strip()) >= 2
+        ]
         icons, icon_ms = detect_icons_bgr(view, ocr_boxes=text_boxes, origin=origin, ov_detector=self.ov_detector)
         som_out = body.get("som_out") or (os.path.join(self.cache_dir, f"ground_som_{mon['alias']}.png") if body.get("with_som", False) else None)
         zoom_reg = parse_region(body.get("zoom_region", ""), view.shape[1], view.shape[0])
@@ -524,6 +528,8 @@ class DesktopState:
         return {"ok": True, "x": int(x), "y": int(y), "button": int(button), "double": bool(double), "via": "send_input"}, expected
 
     def op_click(self, body: dict) -> dict:
+        if body.get("x") is None or body.get("y") is None:
+            return {"ok": False, "error": "Specify x and y"}
         x, y = int(body["x"]), int(body["y"])
         allow_cross = bool(body.get("allow_cross_monitor", False))
         mon, _ = self._get_mon()
@@ -536,6 +542,8 @@ class DesktopState:
         return res
 
     def op_move(self, body: dict) -> dict:
+        if body.get("x") is None or body.get("y") is None:
+            return {"ok": False, "error": "Specify x and y"}
         x, y = int(body["x"]), int(body["y"])
         allow_cross = bool(body.get("allow_cross_monitor", False))
         mon, _ = self._get_mon()
@@ -549,6 +557,8 @@ class DesktopState:
         return {"ok": True, "x": x, "y": y}
 
     def op_drag(self, body: dict) -> dict:
+        if any(body.get(k) is None for k in ("x", "y", "x2", "y2")):
+            return {"ok": False, "error": "Specify x, y, x2 and y2"}
         x1, y1, x2, y2 = int(body["x"]), int(body["y"]), int(body["x2"]), int(body["y2"])
         allow_cross = bool(body.get("allow_cross_monitor", False))
         mon, _ = self._get_mon()
@@ -563,7 +573,12 @@ class DesktopState:
         return {"ok": True, "from": [x1, y1], "to": [x2, y2]}
 
     def op_scroll(self, body: dict) -> dict:
-        x, y, delta = int(body["x"]), int(body["y"]), int(body["delta"])
+        if body.get("x") is None or body.get("y") is None:
+            return {"ok": False, "error": "Specify x and y"}
+        delta = int(body.get("delta") or 0)
+        if delta == 0:
+            return {"ok": False, "error": "Specify non-zero delta"}
+        x, y = int(body["x"]), int(body["y"])
         allow_cross = bool(body.get("allow_cross_monitor", False))
         mon, _ = self._get_mon()
         err = self._fence_point(x, y, mon, allow_cross=allow_cross)
@@ -929,9 +944,9 @@ class DesktopState:
             ign = mon["taskbar_h"] + 6 if mon["taskbar_h"] > 0 else 0
             return full, (mon["x"], mon["y"]), ign
 
-        def _ocr_fn(img, reg, origin):
+        def _ocr_fn(img, reg, origin, lang: str = ""):
             mon, _ = self._get_mon(display_hint)
-            return self.ocr.recognize_bgr(img, region=reg, origin=origin, lang="en", dpi=int(mon.get("dpi", 96)))
+            return self.ocr.recognize_bgr(img, region=reg, origin=origin, lang=lang or "en", dpi=int(mon.get("dpi", 96)))
 
         def _check_modal():
             mon, _ = self._get_mon(display_hint)
@@ -987,7 +1002,7 @@ class DesktopState:
             state_graph=self.graph,
             stop_on_error=bool(body.get("stop_on_error", True)),
             global_dry=bool(body.get("dry_run", False)),
-            abort_on_jump=bool(body.get("abort_on_unexpected_change", False)),
+            abort_on_jump=bool(body.get("abort_on_unexpected_change") or body.get("abort_on_screen_jump") or False),
             jump_threshold=float(body.get("jump_threshold", 0.25)),
         )
 

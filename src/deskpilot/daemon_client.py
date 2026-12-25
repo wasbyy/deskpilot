@@ -86,10 +86,19 @@ class DaemonClient:
             headers["Content-Type"] = "application/json; charset=utf-8"
 
         last_exc: Exception | None = None
+        is_get = method.upper() == "GET"
+        retryable_idle = (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            ConnectionAbortedError,
+            BrokenPipeError,
+            ConnectionResetError,
+        )
         with self._conn_lock:
             for attempt in range(2):
+                reused = self._conn is not None and abs(self._conn_timeout - timeout) <= 0.5
                 try:
-                    if self._conn is None or abs(self._conn_timeout - timeout) > 0.5:
+                    if not reused:
                         self._close_conn_locked()
                         self._conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
                         self._conn_timeout = timeout
@@ -105,8 +114,10 @@ class DaemonClient:
                 except (http.client.HTTPException, OSError) as exc:
                     last_exc = exc
                     self._close_conn_locked()
-                    if attempt == 0:
+                    # Мутирующий POST повторяем только при обрыве уже использованного keep-alive соединения
+                    if attempt == 0 and (is_get or (reused and isinstance(exc, retryable_idle))):
                         continue
+                    break
         assert last_exc is not None
         raise last_exc
 

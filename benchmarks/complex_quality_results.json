@@ -1,0 +1,212 @@
+{
+  "vision_20_cards": {
+    "rapidocr_openvino": {
+      "active_backend": "rapidocr:openvino",
+      "cards": 20,
+      "lines": 100,
+      "icons": 40,
+      "strict_cer_pct": 1.98,
+      "folded_cer_pct": 1.73,
+      "click_in_bbox_pct": 100.0,
+      "icon_hit_pct": 100.0,
+      "p50_ms": 166.15,
+      "p95_ms": 220.96,
+      "by_category": {
+        "96dpi_light": {
+          "strict_cer_pct": 1.0,
+          "folded_cer_pct": 1.0,
+          "bbox_hit_pct": 100.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 166.03
+        },
+        "96dpi_dark": {
+          "strict_cer_pct": 0.56,
+          "folded_cer_pct": 0.56,
+          "bbox_hit_pct": 100.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 163.56
+        },
+        "175dpi_mixed": {
+          "strict_cer_pct": 0.58,
+          "folded_cer_pct": 0.29,
+          "bbox_hit_pct": 100.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 169.35
+        },
+        "dense_table_96dpi": {
+          "strict_cer_pct": 4.62,
+          "folded_cer_pct": 3.85,
+          "bbox_hit_pct": 100.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 182.61
+        },
+        "codes_punctuation_dark": {
+          "strict_cer_pct": 2.0,
+          "folded_cer_pct": 2.0,
+          "bbox_hit_pct": 100.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 167.95
+        }
+      }
+    },
+    "winrt_en": {
+      "active_backend": "winrt",
+      "cards": 20,
+      "lines": 100,
+      "icons": 40,
+      "strict_cer_pct": 47.73,
+      "folded_cer_pct": 35.13,
+      "click_in_bbox_pct": 84.0,
+      "icon_hit_pct": 100.0,
+      "p50_ms": 21.06,
+      "p95_ms": 28.93,
+      "by_category": {
+        "96dpi_light": {
+          "strict_cer_pct": 41.0,
+          "folded_cer_pct": 24.5,
+          "bbox_hit_pct": 95.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 18.38
+        },
+        "96dpi_dark": {
+          "strict_cer_pct": 55.56,
+          "folded_cer_pct": 28.33,
+          "bbox_hit_pct": 35.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 21.6
+        },
+        "175dpi_mixed": {
+          "strict_cer_pct": 49.71,
+          "folded_cer_pct": 32.85,
+          "bbox_hit_pct": 100.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 21.87
+        },
+        "dense_table_96dpi": {
+          "strict_cer_pct": 61.15,
+          "folded_cer_pct": 56.35,
+          "bbox_hit_pct": 100.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 20.25
+        },
+        "codes_punctuation_dark": {
+          "strict_cer_pct": 28.25,
+          "folded_cer_pct": 26.25,
+          "bbox_hit_pct": 90.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 21.98
+        }
+      }
+    },
+    "winrt_ru": {
+      "active_backend": "winrt",
+      "cards": 20,
+      "lines": 100,
+      "icons": 40,
+      "strict_cer_pct": 25.44,
+      "folded_cer_pct": 24.01,
+      "click_in_bbox_pct": 85.0,
+      "icon_hit_pct": 100.0,
+      "p50_ms": 21.75,
+      "p95_ms": 27.04,
+      "by_category": {
+        "96dpi_light": {
+          "strict_cer_pct": 15.25,
+          "folded_cer_pct": 15.25,
+          "bbox_hit_pct": 95.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 19.68
+        },
+        "96dpi_dark": {
+          "strict_cer_pct": 17.22,
+          "folded_cer_pct": 13.33,
+          "bbox_hit_pct": 40.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 22.67
+        },
+        "175dpi_mixed": {
+          "strict_cer_pct": 4.36,
+          "folded_cer_pct": 2.03,
+          "bbox_hit_pct": 100.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 23.51
+        },
+        "dense_table_96dpi": {
+          "strict_cer_pct": 45.19,
+          "folded_cer_pct": 45.19,
+          "bbox_hit_pct": 100.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 22.46
+        },
+        "codes_punctuation_dark": {
+          "strict_cer_pct": 35.5,
+          "folded_cer_pct": 33.75,
+          "bbox_hit_pct": 90.0,
+          "icon_hit_pct": 100.0,
+          "p50_ms": 24.32
+        }
+      }
+    }
+  },
+  "live_complex_5phase": {
+    "display": "right",
+    "phase1_uia_ru_en": {
+      "ok": true,
+      "ms": 351,
+      "cursor_fence_violations": 0
+    },
+    "phase2_real_modal_guard": {
+      "blocked": true,
+      "dispatched": false,
+      "crop_exists": true,
+      "modal_actual": "Dialog: Подтверждение лимита / Limit Warning"
+    },
+    "phase2_modal_confirmed": true,
+    "phase3_occluded_and_shifted_route": {
+      "printwindow_ocr_ok": true,
+      "printwindow_marker_recalled": true,
+      "printwindow_backend": "rapidocr:openvino",
+      "route_after_shift_dark_ok": true,
+      "route_strategy": "ocr"
+    },
+    "phase4_closed_canvas": {
+      "live_ocr_comparison": {
+        "rapidocr_openvino": {
+          "strict_cer_pct": 2.92,
+          "folded_cer_pct": 2.92,
+          "bbox_hit_pct": 100.0,
+          "static_icons_hit": "3/3",
+          "ms": 252.3
+        },
+        "winrt_en": {
+          "strict_cer_pct": 42.34,
+          "folded_cer_pct": 27.01,
+          "bbox_hit_pct": 100.0,
+          "static_icons_hit": "3/3",
+          "ms": 26.0
+        },
+        "winrt_ru": {
+          "strict_cer_pct": 8.76,
+          "folded_cer_pct": 7.3,
+          "bbox_hit_pct": 100.0,
+          "static_icons_hit": "3/3",
+          "ms": 26.0
+        }
+      },
+      "wait_stable_status": "STABLE",
+      "wait_stable_ms": 1341,
+      "ground_found_check_icon": true,
+      "clicked_via_ground": true,
+      "ground_ms": 357
+    },
+    "ground_truth_app": {
+      "ok": true,
+      "status": "WORKBENCH_DONE: 100%",
+      "modal_confirmed": true,
+      "dark_shifted": true,
+      "applied_after_shift": true,
+      "canvas_icon_clicked": true,
+      "total_ms": 10464
+    }
+  }
+}
