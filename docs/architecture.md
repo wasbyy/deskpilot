@@ -1,35 +1,46 @@
-# DeskPilot Architecture
+# DeskPilot Architecture (v0.2)
 
-DeskPilot is designed around one constraint: **real-world latency in Computer Use comes from model round-trips, cold process startups, full-screen image encoding, and fighting the user for one cursor** — not from missing a larger local GPU model.
-
-## Two Independent Backends
+DeskPilot targets real developer workstations **without discrete NVIDIA GPUs** (no PyTorch/CUDA requirement). It splits Computer Use into three concrete execution tracks behind one MCP stdio server and CLI:
 
 ```
 AI Agent (Claude Code / Codex / Cursor / Antigravity / custom)
                 │
                 ▼  MCP stdio (JSON-RPC 2.0, zero extra deps) or CLI
         ┌───────┴────────┐
-        │  DaemonClient  │  (HTTP 127.0.0.1 + random X-Token)
+        │  DaemonClient  │  (HTTP/1.1 keep-alive 127.0.0.1 + random X-Token)
         └───┬────────┬───┘
             │        │
             ▼        ▼
   desktop_daemon   vnc_daemon
   (port 19890)     (port 19899)
+   ├─ Speculative batch engine (pre/post, adaptive settle, WAL, recovery_packet)
+   ├─ SQLite WAL UIStateGraph (privacy-safe signatures, STALE quarantine)
+   ├─ RAM OCR (RapidOCR eslav PP-OCRv5 / OpenVINO, WinRT fallback)
+   └─ Icon detector (MIT OpenCV proposal + optional external OpenVINO YOLO)
 ```
 
-### 1. Windows Multi-Monitor Daemon (`desktop_daemon.py`)
-- **Monitor Fence (`scope`):** sorts monitors left-to-right and assigns `left` / `center` / `right` / `primary`. When pinned to one monitor, window lists, OCR, diff-crops, and waits are restricted to that display's bounds (using each monitor's own taskbar height), and any click outside the fence returns `OUT_OF_MONITOR_SCOPE`.
-- **Per-Monitor DPI Aware v2:** handles mixed scaling (e.g., 175% + 175% + 100%) and negative X origins without coordinate drift.
-- **Persistent UI Automation Worker (`uia_worker.ps1`):** keeps UIA assemblies warm and walks only interactive nodes with depth/node/time budgets. Prefers `InvokePattern`, `SelectionItemPattern`, `TogglePattern`, and `ValuePattern` (zero cursor hijack) before falling back to `SendInput`.
-- **Persistent WinRT OCR Worker (`ocr_worker.ps1`):** keeps Windows OCR engines loaded in memory (no cold runtime load per call). Uses unique temporary PNG paths encoded at compression level 1 to avoid WinRT file locks.
-- **Human-Interrupt Guard:** tracks expected cursor coordinates after physical moves inside a batch; if the user moves the mouse beyond `interrupt_px` (default 80 px), execution aborts immediately with `USER_INTERRUPTED`.
-- **Self-Healing Route Cache:** stores targets with fallback order `UIA query -> template icon -> OCR regex -> window-relative norm_xy -> last_xy`.
+## Three Operating Tracks
 
-### 2. Isolated VNC / RFB Virtual Display Daemon (`vnc_daemon.py`)
-- **Persistent RFB 3.8 Client (`rfb_client.py`):** connects with `shared=1` so any interactive viewer can stay attached. Decodes `Raw`, `CopyRect`, `DesktopSize (-223)`, and `ExtendedDesktopSize (-308)` (only resetting the framebuffer when dimensions actually change).
-- **Zero-Host-Interference Input:** pointer events go over RFB directly; keyboard defaults to native RFB `KeyEvent` (message type 4), with an optional pluggable shell bridge via `DESKPILOT_VNC_KEY_CMD`.
-- **Screen-Jump Guard:** optional `abort_on_screen_jump` stops a batch and saves a ruled diff-crop if more than a threshold fraction of the screen changed unexpectedly before the next action.
-- **Neutral & Portable:** works against any local or tunneled VNC/RFB server exposing a virtual desktop (headless containers, VMs, isolated remote desktops).
+### Track 1 — Native Windows Controls (`desktop_daemon.py` + `uia_worker.py`)
+- **Monitor Fence & Per-Monitor DPI Aware v2:** sorts monitors left-to-right (`left` / `center` / `right` / `primary`), handles mixed DPI scaling (e.g., 175% + 175% + 100%) and negative X origins, masks each display's taskbar height, and blocks out-of-fence clicks with `OUT_OF_MONITOR_SCOPE`.
+- **Native COM `CUIAutomation8` on an MTA thread:** sets `sys.coinit_flags = 0` before importing `comtypes` (required by Microsoft Learn for UIA event handling). Top-level windows are listed in `<1 ms` via Win32 `EnumWindows`; element trees are fetched in one cross-process RPC via `FindAllBuildCache` (**35 ms** median vs **82 ms** in v0.1 PowerShell).
+- **Cursor-free Input Cascade:** `TogglePattern` first for checkboxes, then `InvokePattern` / `SelectionItemPattern` / `ValuePattern` / `LegacyIAccessible.DoDefaultAction` / `PostMessage(BM_CLICK)` before falling back to `SendInput` under the `interrupt_px` guard.
+- **Persistent Lifecycle:** optional Windows `ONLOGON` Scheduled Task (`pythonw.exe`, interactive session) removes the ~1.1 s cold start from ephemeral agent shells.
 
-## Why No Local VLM?
-Many laptops have no discrete NVIDIA GPU. DeskPilot runs smoothly on CPU-only machines (zero PyTorch/CUDA requirement) by combining native OS accessibility trees, built-in Windows OCR, vectorized NumPy tile diffing, and OpenCV template matching — leaving high-level planning to whichever LLM drives the agent.
+### Track 2 — Closed Canvases, Electron & WebView2
+- **Targeted Accessibility Wake-up:** sends `SendMessageTimeout(WM_GETOBJECT, 0, OBJID_CLIENT)` only to `Chrome_RenderWidgetHostHWND` children when an Electron/Chromium window exposes `<=1` interactive node, avoiding the global `SPI_SETSCREENREADER` flag.
+- **Occluded Window Capture:** `PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT)` reads background windows without raising focus (falling back to `BitBlt` when DWM returns a blank surface).
+- **Dirty-Tile Tracking (`win_capture.py`):** 64×64 NumPy tile diffs ignore taskbar strips and thin blinking text carets (`<= 8×48 px`) so settle loops exit as soon as real UI redraw completes.
+- **Bilingual RAM OCR & 3-Layer Grounding (`/ground`):** `RapidOCR` 3.x (`eslav_PP-OCRv5_rec_mobile` on OpenVINO CPU, `use_cls=False`) runs directly on NumPy arrays with dark-mode inversion, 2× cubic upscale on 96 DPI crops, homoglyph folding during regex matching, and incremental union-rect updates. Combined with template-free icon boxes (OpenCV gradient contours with text-center/IoU suppression, or optional external ONNX/OpenVINO detector via `DESKPILOT_ICON_MODEL`), `/ground` emits a unified JSON index, edge-offset mini SoM marks (icons only), and optional 1:1/2× ruler zoom crops.
+
+### Track 3 — Isolated VNC / RFB 3.8 Virtual Displays (`vnc_daemon.py` + `rfb_client.py`)
+- **Lossless `ZRLE (16)` + `ContinuousUpdates (-313)`:** implements all RFC 6143 §7.7.8 subencodings (`0`, `1`, `2..16`, `128`, `130..255`) using stdlib `zlib` and NumPy vectorization (**87.7× compression** on a synthetic `1665×986` office frame). Continuous push mode eliminates 30 ms polling round-trips.
+- **`Fence (-312)` Scope:** always sends a non-empty 4-byte payload (mitigating historical CVE-2017-7393). Note that RFB `Fence` guarantees ordering inside the RFB/TCP stream only — it does **not** prove remote X11 or nested thin-client rendering has finished, so DeskPilot combines `Fence` with its dirty-rect ring buffer and adaptive settle window.
+- **Atomic Resize & Input Safety:** `-223` and `-308` (`ExtendedDesktopSize`) validate `reason`/`status` and keep the previous frame visible until the new size arrives (no black frames). `send_key()` releases all held modifiers inside `finally:`. Optional shell backend uses `xclip -selection clipboard` + `ctrl+v` for non-ASCII/Cyrillic strings when `xclip` is available.
+
+## Verified Speculative Batching & SQLite State Graph
+- **`speculative.py`:** every batch step may declare `id`, `effect` (`readonly | reversible | irreversible`), `idempotent`, `retry.max`, `pre`, `settle`, and `post`. Irreversible steps write `INTENT` to the SQLite WAL before dispatch and **never auto-retry** after `dispatched=True`. Aborts return a structured `recovery_packet` (`status`, `failed_step.dispatched`, `violated_guard`, `committed_prefix`, `remaining_ids`, `env`, ruled failure crop) alongside v0.1 fields.
+- **`state_graph.py`:** stores `states`, `edges`, and `wal_intents` in SQLite (`journal_mode=WAL`). Windows signatures hash class, digit-masked title, and sorted control roles/IDs (never typed text); VNC signatures use taskbar-masked 64-bit `dHash` plus top anchor OCR tokens. Two consecutive failures quarantine an edge as `STALE`. Password/login screens (`is_password=True` or login/payment titles) automatically disable caching.
+
+## License Purity
+This repository ships **MIT-licensed code only**. No third-party AGPL model weights (such as `OmniParser` `icon_detect/model.pt`) are bundled. Users who want neural icon detection can supply their own ONNX/OpenVINO model path via `DESKPILOT_ICON_MODEL`.

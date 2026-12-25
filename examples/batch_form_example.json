@@ -2,12 +2,12 @@
   "stop_on_error": true,
   "abort_on_unexpected_change": false,
   "steps": [
-    { "action": "set_value", "window": "Order Form", "automation_id": "FieldName", "value": "Alex" },
-    { "action": "set_value", "window": "Order Form", "automation_id": "FieldCity", "value": "Berlin" },
-    { "action": "set_value", "window": "Order Form", "automation_id": "FieldNote", "value": "Priority batch" },
-    { "action": "click_element", "window": "Order Form", "automation_id": "ConfirmCheck" },
-    { "action": "click_element", "window": "Order Form", "automation_id": "ProcessButton" },
-    { "action": "wait_element", "window": "Order Form", "find": "Ready: #42", "timeout_sec": 10 },
-    { "action": "click_icon", "name": "confirm_badge", "threshold": 0.9 }
+    { "id": "s0_name", "action": "set_value", "window": "Order Form", "automation_id": "FieldName", "value": "Alex", "effect": "reversible", "idempotent": true },
+    { "id": "s1_city", "action": "set_value", "window": "Order Form", "automation_id": "FieldCity", "value": "Berlin", "effect": "reversible", "idempotent": true },
+    { "id": "s2_note", "action": "set_value", "window": "Order Form", "automation_id": "FieldNote", "value": "Priority batch", "effect": "reversible", "idempotent": true },
+    { "id": "s3_confirm", "action": "click_element", "window": "Order Form", "automation_id": "ConfirmCheck", "effect": "reversible", "pre": { "no_modal": true } },
+    { "id": "s4_process", "action": "click_element", "window": "Order Form", "automation_id": "ProcessButton", "effect": "irreversible", "retry": { "max": 0 }, "pre": { "no_modal": true }, "settle": { "mode": "auto", "min_ms": 60, "quiet_ms": 120, "max_ms": 2000 } },
+    { "id": "s5_wait", "action": "wait_element", "window": "Order Form", "find": "Ready: #42", "timeout_sec": 10 },
+    { "id": "s6_badge", "action": "click_icon", "name": "confirm_badge", "threshold": 0.9, "effect": "irreversible", "retry": { "max": 0 }, "post": { "roi_diff": { "r": 48, "min_samples": 12 } } }
   ]
 }

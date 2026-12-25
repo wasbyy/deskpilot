@@ -1,0 +1,54 @@
+{
+  "vision_suite": {
+    "rapidocr": {
+      "active_backend": "rapidocr:openvino",
+      "strict_cer_pct": 4.76,
+      "click_in_bbox_text_pct": 100.0,
+      "icon_hit_pct": 100.0,
+      "p50_ms": 203.03,
+      "p95_ms": 212.07
+    },
+    "winrt": {
+      "active_backend": "winrt",
+      "strict_cer_pct": 34.01,
+      "click_in_bbox_text_pct": 66.7,
+      "icon_hit_pct": 100.0,
+      "p50_ms": 18.85,
+      "p95_ms": 19.07
+    }
+  },
+  "mock_rfb_1665x986": {
+    "raw": {
+      "first_frame_ms": 14.45,
+      "bytes_full_frame": 6566776,
+      "view_read_p50_ms": 0.0,
+      "view_read_p95_ms": 0.0,
+      "fence_ok": false
+    },
+    "zrle": {
+      "first_frame_ms": 17.8,
+      "bytes_full_frame": 74850,
+      "view_read_p50_ms": 0.0,
+      "view_read_p95_ms": 0.0,
+      "fence_ok": true
+    },
+    "compression_ratio_x": 87.7
+  },
+  "speculative_stress": {
+    "modal_blocked_10": 10,
+    "irrev_false_retries": 0
+  },
+  "live_right_monitor": {
+    "display": "right",
+    "uia_enum_windows_p50_ms": 0.0,
+    "uia_tree_com_p50_ms": 35.0,
+    "form_batch_8steps_ms_runs": [
+      1639.0,
+      1660.0,
+      1619.0
+    ],
+    "form_batch_8steps_ms_median": 1639.0,
+    "focus_steals_during_cursor_free_batch": 1,
+    "cursor_fence_violations_during_cursor_free_batch": 0
+  }
+}

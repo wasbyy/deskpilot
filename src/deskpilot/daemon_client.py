@@ -1,15 +1,16 @@
-"""Zero-dependency HTTP client and lifecycle manager for DeskPilot daemons."""
+"""Zero-dependency HTTP keep-alive client and lifecycle manager (incl. ONLOGON autostart) for DeskPilot."""
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
-import urllib.error
-import urllib.request
 
 from deskpilot.desktop_daemon import DEFAULT_CACHE_DIR as DESKTOP_CACHE_DIR
 from deskpilot.desktop_daemon import DEFAULT_PORT as DESKTOP_PORT
@@ -17,6 +18,7 @@ from deskpilot.vnc_daemon import DEFAULT_CACHE_DIR as VNC_CACHE_DIR
 from deskpilot.vnc_daemon import DEFAULT_PORT as VNC_PORT
 
 CREATE_NO_WINDOW = 0x08000000
+AUTOSTART_TASK_NAME = "DeskPilotDesktopDaemon"
 
 
 def _port_open(port: int, timeout: float = 0.15) -> bool:
@@ -51,6 +53,9 @@ class DaemonClient:
         self.key_backend = key_backend
         self.token_file = os.path.join(self.cache_dir, "daemon.token")
         self.pid_file = os.path.join(self.cache_dir, "daemon.pid")
+        self._conn_lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+        self._conn_timeout: float = 90.0
 
     def _read_token(self) -> str:
         if not os.path.exists(self.token_file):
@@ -58,26 +63,52 @@ class DaemonClient:
         with open(self.token_file, "r", encoding="ascii", errors="ignore") as f:
             return f.read().strip()
 
+    def _close_conn_locked(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def close(self) -> None:
+        with self._conn_lock:
+            self._close_conn_locked()
+
     def request(self, method: str, endpoint: str, body: dict | None = None, timeout: float = 90.0) -> dict:
         token = self._read_token()
         if not token:
             raise RuntimeError(f"Daemon token not found: {self.token_file}")
-        url = f"http://127.0.0.1:{self.port}{endpoint}"
-        headers = {"X-Token": token}
+        headers = {"X-Token": token, "Connection": "keep-alive"}
         data = None
         if method.upper() == "POST":
             data = json.dumps(body or {}, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json; charset=utf-8"
-        req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace")
-            try:
-                return json.loads(raw)
-            except Exception:
-                return {"ok": False, "error": f"HTTP {exc.code}: {raw}"}
+
+        last_exc: Exception | None = None
+        with self._conn_lock:
+            for attempt in range(2):
+                try:
+                    if self._conn is None or abs(self._conn_timeout - timeout) > 0.5:
+                        self._close_conn_locked()
+                        self._conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+                        self._conn_timeout = timeout
+                    self._conn.request(method.upper(), endpoint, body=data, headers=headers)
+                    resp = self._conn.getresponse()
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    if resp.will_close:
+                        self._close_conn_locked()
+                    try:
+                        return json.loads(raw)
+                    except Exception:
+                        return {"ok": False, "error": f"HTTP {resp.status}: {raw}"}
+                except (http.client.HTTPException, OSError) as exc:
+                    last_exc = exc
+                    self._close_conn_locked()
+                    if attempt == 0:
+                        continue
+        assert last_exc is not None
+        raise last_exc
 
     def is_alive(self) -> bool:
         if not _port_open(self.port):
@@ -105,7 +136,7 @@ class DaemonClient:
         deadline = time.perf_counter() + wait_timeout
         last_h = None
         while time.perf_counter() < deadline:
-            time.sleep(0.15)
+            time.sleep(0.1)
             if self.is_alive():
                 last_h = self.request("GET", "/health", timeout=3.0)
                 if not wait_rfb or last_h.get("rfb_connected"):
@@ -121,6 +152,7 @@ class DaemonClient:
             except Exception:
                 pass
             time.sleep(0.25)
+        self.close()
         if os.path.exists(self.pid_file):
             try:
                 os.remove(self.pid_file)
@@ -135,3 +167,64 @@ class DaemonClient:
     def get(self, endpoint: str, timeout: float = 15.0) -> dict:
         self.ensure_started(wait_rfb=(self.mode == "vnc"))
         return self.request("GET", endpoint, None, timeout=timeout)
+
+    def _autostart_exe(self) -> str:
+        # pythonw.exe запускает демон без консольного окна в интерактивной сессии пользователя
+        py_dir = os.path.dirname(os.path.abspath(sys.executable))
+        cand = os.path.join(py_dir, "pythonw.exe")
+        if os.path.exists(cand):
+            return cand
+        return shutil.which("pythonw.exe") or sys.executable
+
+    def autostart_status(self, task_name: str = AUTOSTART_TASK_NAME) -> dict:
+        if os.name != "nt":
+            return {"ok": False, "supported": False, "error": "ONLOGON Scheduled Task is Windows-only"}
+        res = subprocess.run(
+            ["schtasks.exe", "/Query", "/TN", task_name, "/FO", "LIST"],
+            capture_output=True,
+            text=True,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        installed = res.returncode == 0
+        return {
+            "ok": True,
+            "supported": True,
+            "task_name": task_name,
+            "installed": installed,
+            "detail": (res.stdout or res.stderr).strip()[:400],
+        }
+
+    def install_autostart(self, task_name: str = AUTOSTART_TASK_NAME) -> dict:
+        if os.name != "nt":
+            return {"ok": False, "supported": False, "error": "ONLOGON Scheduled Task is Windows-only"}
+        exe = self._autostart_exe()
+        tr = f'"{exe}" -X utf8 -m {self.module} --port {self.port} --cache-dir "{self.cache_dir}"'
+        if self.mode == "vnc":
+            tr += f" --vnc-host {self.vnc_host} --vnc-port {self.vnc_port} --key-backend {self.key_backend}"
+        res = subprocess.run(
+            ["schtasks.exe", "/Create", "/F", "/SC", "ONLOGON", "/IT", "/TN", task_name, "/TR", tr],
+            capture_output=True,
+            text=True,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return {
+            "ok": res.returncode == 0,
+            "task_name": task_name,
+            "command": tr,
+            "output": (res.stdout or res.stderr).strip(),
+        }
+
+    def remove_autostart(self, task_name: str = AUTOSTART_TASK_NAME) -> dict:
+        if os.name != "nt":
+            return {"ok": False, "supported": False, "error": "ONLOGON Scheduled Task is Windows-only"}
+        res = subprocess.run(
+            ["schtasks.exe", "/Delete", "/F", "/TN", task_name],
+            capture_output=True,
+            text=True,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return {
+            "ok": res.returncode == 0,
+            "task_name": task_name,
+            "output": (res.stdout or res.stderr).strip(),
+        }

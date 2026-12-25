@@ -61,7 +61,15 @@ class ShellKeyBackend:
         t0 = time.perf_counter()
         cmds: list[str] = []
         if text:
-            cmds.append(f"xdotool type --delay {int(hold_ms)} --clearmodifiers -- {shlex.quote(text)}")
+            if any(ord(ch) > 127 for ch in text):
+                # Обход потери первого Unicode keysym в Xvnc: кладём UTF-8 в буфер через xclip и вставляем Ctrl+V
+                quoted = shlex.quote(text)
+                cmds.append(
+                    f"(command -v xclip >/dev/null 2>&1 && printf %s {quoted} | xclip -selection clipboard && xdotool key --clearmodifiers ctrl+v) "
+                    f"|| xdotool type --delay {int(hold_ms)} --clearmodifiers -- {quoted}"
+                )
+            else:
+                cmds.append(f"xdotool type --delay {int(hold_ms)} --clearmodifiers -- {shlex.quote(text)}")
         if sequence:
             keys = [p.strip() for p in sequence.split(",") if p.strip()]
             if keys:

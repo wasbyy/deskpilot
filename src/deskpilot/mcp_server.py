@@ -216,8 +216,25 @@ DESKTOP_TOOLS = [
         },
     },
     {
+        "name": "desktop_ground",
+        "description": "3-layer grounding for closed canvases/Electron/unknown UI: unified UIA + bilingual RapidOCR + template-free icon index, optional edge-offset mini SoM marks, and 1:1/2x zoom crop with coordinate ruler.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "display": {"type": "string"},
+                "window": {"type": "string"},
+                "hwnd": {"type": "integer"},
+                "region": {"type": "string"},
+                "zoom_region": {"type": "string", "description": "Optional x,y,w,h region for 1:1/2x ruler zoom"},
+                "with_som": {"type": "boolean"},
+                "skip_ocr": {"type": "boolean"},
+                "max_elements": {"type": "integer"},
+            },
+        },
+    },
+    {
         "name": "desktop_batch",
-        "description": "Execute a multi-step sequence of UI actions in a single tool call with human-interrupt and screen-jump guards.",
+        "description": "Execute a multi-step speculative batch in one tool call with pre/post guards, adaptive settle, WAL commits for irreversible steps, and a compact recovery_packet on failure.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -342,8 +359,21 @@ VNC_TOOLS = [
         },
     },
     {
+        "name": "vnc_ground",
+        "description": "3-layer grounding on the pixel-only VNC display: bilingual RapidOCR + template-free icon boxes, optional mini SoM marks, and 2x ruler zoom crop.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "region": {"type": "string"},
+                "zoom_region": {"type": "string"},
+                "with_som": {"type": "boolean"},
+                "max_elements": {"type": "integer"},
+            },
+        },
+    },
+    {
         "name": "vnc_batch",
-        "description": "Execute multiple VNC actions in one round-trip with optional abort_on_screen_jump.",
+        "description": "Execute multiple VNC actions in one speculative round-trip with pre/post guards, adaptive settle, WAL commits, and recovery_packet.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -416,6 +446,8 @@ class McpDispatcher:
         if name == "desktop_route":
             op = args.get("op", "run")
             return c.post(f"/route/{op}", args)
+        if name == "desktop_ground":
+            return c.post("/ground", args)
         if name == "desktop_batch":
             return c.post("/batch", args)
         return {"ok": False, "error": f"Unhandled desktop tool: {name}"}
@@ -443,6 +475,8 @@ class McpDispatcher:
         if name == "vnc_route":
             op = args.get("op", "run")
             return c.post(f"/route/{op}", args)
+        if name == "vnc_ground":
+            return c.post("/ground", args)
         if name == "vnc_batch":
             return c.post("/batch", args)
         return {"ok": False, "error": f"Unhandled vnc tool: {name}"}

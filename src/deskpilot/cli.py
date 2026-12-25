@@ -38,7 +38,7 @@ def main(argv: list[str] | None = None) -> None:
 
     # Daemon management
     p_d = sub.add_parser("daemon", help="Manage background daemon processes")
-    p_d.add_argument("action", choices=["start", "stop", "status"])
+    p_d.add_argument("action", choices=["start", "stop", "status", "autostart-status", "autostart-install", "autostart-remove"])
     p_d.add_argument("--mode", choices=["desktop", "vnc"], default="desktop")
     p_d.add_argument("--port", type=int, default=None)
     p_d.add_argument("--vnc-host", default="127.0.0.1")
@@ -126,6 +126,12 @@ def main(argv: list[str] | None = None) -> None:
             _print(client.ensure_started(wait_rfb=(args.mode == "vnc")))
         elif args.action == "stop":
             _print(client.stop())
+        elif args.action == "autostart-status":
+            _print(client.autostart_status())
+        elif args.action == "autostart-install":
+            _print(client.install_autostart())
+        elif args.action == "autostart-remove":
+            _print(client.remove_autostart())
         else:
             if client.is_alive():
                 _print(client.request("GET", "/health", timeout=3.0))
@@ -165,6 +171,8 @@ def main(argv: list[str] | None = None) -> None:
                 "focus": "/focus",
                 "tree": "/tree",
                 "ocr": "/ocr",
+                "ground": "/ground",
+                "graph-wal": "/graph/wal",
                 "diff-crop": "/diff-crop",
                 "screenshot": "/screenshot",
                 "wait-stable": "/wait-stable",
@@ -242,6 +250,9 @@ def main(argv: list[str] | None = None) -> None:
         else:
             endpoint_map = {
                 "ocr": "/ocr",
+                "ground": "/ground",
+                "graph-wal": "/graph/wal",
+                "clipboard": "/clipboard",
                 "diff-crop": "/diff-crop",
                 "screenshot": "/screenshot",
                 "wait-stable": "/wait-stable",

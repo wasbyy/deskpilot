@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deskpilot"
-version = "0.1.0"
-description = "Fast, GPU-free Computer Use for AI agents: multi-monitor Windows (UI Automation + Monitor Fence + Human-Interrupt Guard) and isolated VNC virtual displays via MCP and CLI."
+version = "0.2.0"
+description = "Fast, GPU-free Computer Use for AI agents: multi-monitor Windows (native COM UIA, dirty-rect capture, bilingual RapidOCR, verified speculative batching) and isolated VNC virtual displays (ZRLE, ContinuousUpdates, Fence) via MCP and CLI."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -39,9 +39,14 @@ classifiers = [
 dependencies = [
     "numpy>=1.24",
     "opencv-python>=4.8",
+    "comtypes>=1.4; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
+vision = [
+    "rapidocr>=3.0",
+    "openvino>=2025.0",
+]
 dev = [
     "pytest>=7.4",
     "ruff>=0.4",

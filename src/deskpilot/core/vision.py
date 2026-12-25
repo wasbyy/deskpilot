@@ -298,12 +298,46 @@ def match_template_bgr(
     ]
 
 
+# Визуальные двойники кириллицы и латиницы для устойчивого regex-поиска по смешанным строкам
+_HOMOGLYPH_MAP = str.maketrans(
+    {
+        "А": "A",
+        "В": "B",
+        "С": "C",
+        "Е": "E",
+        "Н": "H",
+        "К": "K",
+        "М": "M",
+        "О": "O",
+        "Р": "P",
+        "Т": "T",
+        "Х": "X",
+        "а": "a",
+        "е": "e",
+        "о": "o",
+        "р": "p",
+        "с": "c",
+        "у": "y",
+        "х": "x",
+        "і": "i",
+        "І": "I",
+        "ё": "е",
+    }
+)
+
+
+def fold_homoglyphs(text: str) -> str:
+    """Map visually identical Cyrillic/Latin homoglyphs to a shared canon for matching."""
+    return (text or "").translate(_HOMOGLYPH_MAP)
+
+
 def filter_ocr_lines(
     lines: list[dict] | None,
     find_re: str = "",
     diff_only: bool = False,
     prev_lines: list[dict] | None = None,
     max_lines: int = 120,
+    fold_confusables: bool = True,
 ) -> tuple[list[dict], int]:
     filtered = list(lines or [])
     if diff_only and prev_lines:
@@ -311,7 +345,15 @@ def filter_ocr_lines(
         filtered = [item for item in filtered if f"{item.get('text','')}|{item.get('cy',0)}" not in prev_set]
     if find_re:
         pat = re.compile(find_re, re.IGNORECASE)
-        filtered = [item for item in filtered if pat.search(item.get("text", ""))]
+        pat_fold = re.compile(fold_homoglyphs(find_re), re.IGNORECASE) if fold_confusables else None
+        matched = []
+        for item in filtered:
+            txt = item.get("text", "")
+            if pat.search(txt):
+                matched.append(item)
+            elif pat_fold is not None and pat_fold.search(fold_homoglyphs(txt)):
+                matched.append(item)
+        filtered = matched
     total = len(filtered)
     return filtered[:max_lines], total
 

@@ -1,4 +1,4 @@
-"""Persistent Windows multi-monitor daemon (Monitor Fence, Human-Interrupt Guard, UIA, OCR, batch)."""
+"""Persistent Windows multi-monitor daemon v0.2 (COM UIA MTA, PrintWindow, dirty tiles, bilingual OCR, icon detection, speculative batch, SQLite graph)."""
 
 from __future__ import annotations
 
@@ -14,15 +14,21 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from deskpilot.core import win_capture, win_input
+from deskpilot.core.icon_detector import (
+    OpenVinoIconDetector,
+    detect_icons_bgr,
+    match_template_resilient,
+    render_som_and_ground,
+)
 from deskpilot.core.ocr_worker import OcrWorker
+from deskpilot.core.speculative import run_speculative_batch
+from deskpilot.core.state_graph import UIStateGraph, compute_desktop_sig
 from deskpilot.core.uia_worker import UiaWorker
 from deskpilot.core.vision import (
     RouteCache,
-    compare_frames_bgr,
     filter_ocr_lines,
     load_image,
     make_diff_crop,
-    match_template_bgr,
     parse_region,
     save_image,
 )
@@ -37,21 +43,37 @@ def _safe_name(name: str) -> str:
     return name
 
 
+def _maybe_load_icon_detector(cache_dir: str) -> OpenVinoIconDetector | None:
+    model_path = os.environ.get("DESKPILOT_ICON_MODEL", "").strip()
+    if not model_path:
+        default_p = os.path.join(os.path.expanduser("~"), ".deskpilot", "models", "icon_detect.onnx")
+        if os.path.exists(default_p):
+            model_path = default_p
+    if not model_path or not os.path.exists(model_path):
+        return None
+    try:
+        return OpenVinoIconDetector(model_path, cache_dir=os.path.join(cache_dir, "ov_cache"))
+    except Exception:
+        return None
+
+
 class DesktopState:
     def __init__(self, cache_dir: str):
         self.cache_dir = cache_dir
         self.icons_dir = os.path.join(cache_dir, "icons")
         self.routes_file = os.path.join(cache_dir, "routes.json")
+        self.graph_file = os.path.join(cache_dir, "state_graph.db")
         os.makedirs(self.cache_dir, exist_ok=True)
         os.makedirs(self.icons_dir, exist_ok=True)
         self.start_ts = time.time()
         self.uia = UiaWorker()
         self.ocr = OcrWorker(self.cache_dir)
         self.routes = RouteCache(self.routes_file)
+        self.graph = UIStateGraph(self.graph_file)
+        self.ov_detector = _maybe_load_icon_detector(self.cache_dir)
         self.lock = threading.Lock()
         self.prev_frames: dict = {}
         self.prev_ocr: dict = {}
-        # Scope can be a single monitor alias (left/center/right/primary) or "all"
         self.scope = {
             "display": "primary",
             "respect_user": True,
@@ -111,9 +133,13 @@ class DesktopState:
         mon = win_capture.resolve_display(self.scope["display"], screens=screens)
         return {
             "ok": True,
+            "version": "0.2.0",
             "pid": os.getpid(),
             "scope": {**self.scope, "resolved_alias": mon["alias"], "rect": [mon["x"], mon["y"], mon["w"], mon["h"]]},
             "screens_count": len(screens),
+            "uia_backend": self.uia.backend,
+            "ocr_backend": self.ocr.active_backend,
+            "icon_detector": "openvino" if self.ov_detector is not None else "opencv",
             "uptime_sec": round(time.time() - self.start_ts, 1),
         }
 
@@ -198,8 +224,16 @@ class DesktopState:
             automation_id=body.get("automation_id") or "",
         )
 
-    def _capture_mon(self, display_override: str | None = None, region_str: str = ""):
+    def _capture_mon(self, display_override: str | None = None, region_str: str = "", hwnd: int = 0):
         mon, _ = self._get_mon(display_override)
+        if int(hwnd or 0) > 0:
+            frame, (wx, wy, ww, wh) = win_capture.capture_window_bgr(int(hwnd))
+            reg = parse_region(region_str, ww, wh)
+            if reg:
+                rx, ry, rw, rh = reg
+                return frame[ry : ry + rh, rx : rx + rw], frame, {**mon, "x": wx, "y": wy, "w": ww, "h": wh}, (wx + rx, wy + ry), reg
+            return frame, frame, {**mon, "x": wx, "y": wy, "w": ww, "h": wh}, (wx, wy), None
+
         frame = win_capture.capture_rect_bgr(mon["x"], mon["y"], mon["w"], mon["h"])
         reg = parse_region(region_str, mon["w"], mon["h"])
         if reg:
@@ -210,7 +244,7 @@ class DesktopState:
 
     def op_screenshot(self, body: dict) -> dict:
         t0 = time.perf_counter()
-        view, _, mon, origin, _ = self._capture_mon(body.get("display"), body.get("region", ""))
+        view, _, mon, origin, _ = self._capture_mon(body.get("display"), body.get("region", ""), int(body.get("hwnd", 0)))
         out = body.get("out") or os.path.join(self.cache_dir, f"screen_{mon['alias']}.png")
         save_image(out, view, fmt=body.get("fmt"))
         h, w = view.shape[:2]
@@ -226,14 +260,25 @@ class DesktopState:
 
     def op_ocr(self, body: dict) -> dict:
         t0 = time.perf_counter()
-        view, full, mon, origin, reg = self._capture_mon(body.get("display"), body.get("region", ""))
-        cache_key = body.get("cache_key") or mon["alias"]
+        hwnd = int(body.get("hwnd", 0))
+        view, full, mon, origin, reg = self._capture_mon(body.get("display"), body.get("region", ""), hwnd)
+        cache_key = body.get("cache_key") or (f"hwnd_{hwnd}" if hwnd else mon["alias"])
         lang = body.get("lang") or "en"
-        res = self.ocr.recognize_bgr(view, region=None, origin=origin, lang=lang)
+        dpi = int(mon.get("dpi", 96))
+        incremental = bool(body.get("incremental", True)) and reg is None
+        with self.lock:
+            prev_lines = self.prev_ocr.get(cache_key)
+            prev_frame = self.prev_frames.get(cache_key)
+        if incremental and prev_frame is not None and prev_lines is not None:
+            ign = 0 if hwnd else (mon["taskbar_h"] + 6 if mon["taskbar_h"] > 0 else 0)
+            res = self.ocr.recognize_incremental(
+                full, prev_frame, prev_lines, origin=origin, lang=lang, dpi=dpi, ignore_bottom_px=ign
+            )
+        else:
+            res = self.ocr.recognize_bgr(view, region=None, origin=origin, lang=lang, dpi=dpi)
         if not res["ok"]:
             return res
         with self.lock:
-            prev_lines = self.prev_ocr.get(cache_key)
             self.prev_ocr[cache_key] = res["lines"]
             if reg is None:
                 self.prev_frames[cache_key] = full
@@ -252,12 +297,72 @@ class DesktopState:
             "total": total,
             "width": vw,
             "height": vh,
+            "backend": res.get("backend", self.ocr.active_backend),
+            "incremental": bool(res.get("incremental", False)),
+            "ms": int((time.perf_counter() - t0) * 1000),
+        }
+
+    def op_ground(self, body: dict) -> dict:
+        t0 = time.perf_counter()
+        hwnd = int(body.get("hwnd", 0))
+        view, _, mon, origin, _ = self._capture_mon(body.get("display"), body.get("region", ""), hwnd)
+        dpi = int(mon.get("dpi", 96))
+
+        uia_elems: list[dict] = []
+        win_info = None
+        if body.get("window") or hwnd:
+            tres = self.op_tree(
+                {
+                    "display": body.get("display"),
+                    "window": body.get("window") or "",
+                    "hwnd": hwnd,
+                    "max_nodes": int(body.get("max_elements", 100)),
+                    "interactive_only": True,
+                }
+            )
+            if tres.get("ok"):
+                uia_elems = tres.get("elements") or []
+                win_info = tres.get("window")
+
+        ocr_lines: list[dict] = []
+        ocr_backend = self.ocr.active_backend
+        if not body.get("skip_ocr", False):
+            ocr_res = self.ocr.recognize_bgr(view, region=None, origin=origin, lang=body.get("lang") or "en", dpi=dpi)
+            ocr_lines = ocr_res.get("lines") or []
+            ocr_backend = ocr_res.get("backend", ocr_backend)
+
+        text_boxes = [(int(ln["x"]), int(ln["y"]), int(ln["w"]), int(ln["h"])) for ln in ocr_lines if "x" in ln]
+        icons, icon_ms = detect_icons_bgr(view, ocr_boxes=text_boxes, origin=origin, ov_detector=self.ov_detector)
+        som_out = body.get("som_out") or (os.path.join(self.cache_dir, f"ground_som_{mon['alias']}.png") if body.get("with_som", False) else None)
+        zoom_reg = parse_region(body.get("zoom_region", ""), view.shape[1], view.shape[0])
+        zoom_out = os.path.join(self.cache_dir, f"ground_zoom_{mon['alias']}.png") if zoom_reg else None
+        payload = render_som_and_ground(
+            view,
+            uia_elements=uia_elems,
+            ocr_lines=ocr_lines,
+            icon_boxes=icons,
+            origin=origin,
+            som_out_path=som_out,
+            zoom_region=zoom_reg,
+            zoom_out_path=zoom_out,
+            dpi=dpi,
+            max_elements=int(body.get("max_elements", 120)),
+        )
+        sig = compute_desktop_sig(win_info, uia_elems) if win_info else {"sig": None, "sensitive": False}
+        return {
+            "ok": True,
+            "display": mon["alias"],
+            **payload,
+            "state_sig": sig["sig"],
+            "sensitive": sig["sensitive"],
+            "ocr_backend": ocr_backend,
+            "icon_ms": icon_ms,
             "ms": int((time.perf_counter() - t0) * 1000),
         }
 
     def op_diff_crop(self, body: dict) -> dict:
         t0 = time.perf_counter()
-        _, full, mon, _, _ = self._capture_mon(body.get("display"), "")
+        _, full, mon, _, _ = self._capture_mon(body.get("display"), "", int(body.get("hwnd", 0)))
         cache_key = body.get("cache_key") or mon["alias"]
         out = body.get("out") or os.path.join(self.cache_dir, f"diff_{cache_key}.png")
         ignore_bottom = (
@@ -278,8 +383,8 @@ class DesktopState:
 
     def op_wait_stable(self, body: dict) -> dict:
         t0 = time.perf_counter()
-        stable_sec = float(body.get("stable_sec", 2.0))
-        timeout_sec = float(body.get("timeout_sec", 60))
+        stable_sec = float(body.get("stable_sec", 0.35))
+        timeout_sec = float(body.get("timeout_sec", 30))
         reg_str = body.get("region") or ""
         lang = body.get("lang") or "en"
         skip_ocr = bool(body.get("skip_ocr", False))
@@ -292,11 +397,11 @@ class DesktopState:
         deadline = time.perf_counter() + timeout_sec
         changes_seen = 0
         while time.perf_counter() < deadline:
-            time.sleep(0.25)
+            time.sleep(0.08)
             cur_view, cur_full, mon, origin, reg = self._capture_mon(body.get("display"), reg_str)
-            dr = compare_frames_bgr(last_view, cur_view, ignore_bottom_px=eff_ignore, step=2, threshold=36)
+            dr = win_capture.extract_dirty_tiles(last_view, cur_view, ignore_bottom_px=eff_ignore, filter_caret=True)
             last_view, last_full = cur_view, cur_full
-            if dr["changed_samples"] < 25:
+            if dr["only_caret_or_noise"]:
                 if stable_since is None:
                     stable_since = time.perf_counter()
                 if time.perf_counter() - stable_since >= stable_sec:
@@ -310,7 +415,7 @@ class DesktopState:
         status = "STABLE" if stable_since is not None else "TIMEOUT"
         lines_out, total = [], 0
         if not skip_ocr:
-            ocr_res = self.ocr.recognize_bgr(last_view, region=None, origin=origin, lang=lang)
+            ocr_res = self.ocr.recognize_bgr(last_view, region=None, origin=origin, lang=lang, dpi=int(mon.get("dpi", 96)))
             if ocr_res["ok"]:
                 with self.lock:
                     prev_lines = self.prev_ocr.get(cache_key)
@@ -338,7 +443,7 @@ class DesktopState:
         if not find_re:
             return {"ok": False, "error": "Specify find regex"}
         timeout_sec = float(body.get("timeout_sec", 30))
-        poll_ms = max(100, int(body.get("poll_ms", 250)))
+        poll_ms = max(80, int(body.get("poll_ms", 180)))
         lang = body.get("lang") or "en"
         reg_str = body.get("region") or ""
         deadline = time.perf_counter() + timeout_sec
@@ -348,12 +453,12 @@ class DesktopState:
             view, _, mon, origin, _ = self._capture_mon(body.get("display"), reg_str)
             should_ocr = last_view is None
             if not should_ocr:
-                dr = compare_frames_bgr(last_view, view, ignore_bottom_px=0, step=3, threshold=32)
-                should_ocr = dr["changed_samples"] >= 15
+                dr = win_capture.extract_dirty_tiles(last_view, view, ignore_bottom_px=0, filter_caret=True)
+                should_ocr = not dr["only_caret_or_noise"]
             if should_ocr:
                 last_view = view
                 checks += 1
-                res = self.ocr.recognize_bgr(view, region=None, origin=origin, lang=lang)
+                res = self.ocr.recognize_bgr(view, region=None, origin=origin, lang=lang, dpi=int(mon.get("dpi", 96)))
                 if res["ok"]:
                     matches, total = filter_ocr_lines(res["lines"], find_re=find_re, max_lines=50)
                     if total > 0:
@@ -400,7 +505,7 @@ class DesktopState:
                 return res
             if time.perf_counter() >= deadline:
                 return {"ok": False, "error": f"Element not found within {timeout_sec}s", "ms": int((time.perf_counter() - t0) * 1000)}
-            time.sleep(0.2)
+            time.sleep(0.1)
 
     def _physical_click(self, x: int, y: int, button: int = 1, double: bool = False, restore=None, allow_cross: bool = False):
         mon, _ = self._get_mon()
@@ -541,8 +646,8 @@ class DesktopState:
         find_re = body.get("find") or ""
         if not find_re:
             return {"ok": False, "error": "Specify find regex"}
-        view, _, mon, origin, _ = self._capture_mon(body.get("display"), body.get("region", ""))
-        res = self.ocr.recognize_bgr(view, region=None, origin=origin, lang=body.get("lang") or "en")
+        view, _, mon, origin, _ = self._capture_mon(body.get("display"), body.get("region", ""), int(body.get("hwnd", 0)))
+        res = self.ocr.recognize_bgr(view, region=None, origin=origin, lang=body.get("lang") or "en", dpi=int(mon.get("dpi", 96)))
         if not res["ok"]:
             return res
         matches, total = filter_ocr_lines(res["lines"], find_re=find_re, max_lines=50)
@@ -559,7 +664,7 @@ class DesktopState:
 
     def op_icon_save(self, body: dict) -> dict:
         name = _safe_name(body.get("name", ""))
-        view, _, mon, _, reg = self._capture_mon(body.get("display"), body.get("region", ""))
+        view, _, mon, _, reg = self._capture_mon(body.get("display"), body.get("region", ""), int(body.get("hwnd", 0)))
         if not reg:
             return {"ok": False, "error": "Specify region x,y,w,h"}
         path = os.path.join(self.icons_dir, f"{name}.png")
@@ -567,23 +672,48 @@ class DesktopState:
         h, w = view.shape[:2]
         return {"ok": True, "name": name, "path": path, "display": mon["alias"], "width": w, "height": h}
 
-    def _find_icon(self, name: str, display_override: str | None = None, region_str: str = "", threshold: float = 0.85, max_matches: int = 5):
+    def _find_icon(
+        self,
+        name: str,
+        display_override: str | None = None,
+        region_str: str = "",
+        threshold: float = 0.85,
+        max_matches: int = 5,
+        multiscale: bool = True,
+    ):
         _safe_name(name)
         path = os.path.join(self.icons_dir, f"{name}.png")
         if not os.path.exists(path):
             raise FileNotFoundError(f"Icon template not found: {path}")
         tmpl = load_image(path)
         view, _, mon, origin, _ = self._capture_mon(display_override, region_str)
-        return match_template_bgr(view, tmpl, region=None, origin=origin, threshold=threshold, max_matches=max_matches), mon
+        return (
+            match_template_resilient(
+                view, tmpl, region=None, origin=origin, threshold=threshold, max_matches=max_matches, multiscale=multiscale, edge_fallback=True
+            ),
+            mon,
+        )
 
     def op_icon_find(self, body: dict) -> dict:
         t0 = time.perf_counter()
-        matches, mon = self._find_icon(body.get("name", ""), body.get("display"), body.get("region", ""), float(body.get("threshold", 0.85)))
+        matches, mon = self._find_icon(
+            body.get("name", ""),
+            body.get("display"),
+            body.get("region", ""),
+            float(body.get("threshold", 0.85)),
+            multiscale=bool(body.get("multiscale", True)),
+        )
         return {"ok": len(matches) > 0, "display": mon["alias"], "matches": matches, "ms": int((time.perf_counter() - t0) * 1000)}
 
     def op_icon_click(self, body: dict) -> dict:
         t0 = time.perf_counter()
-        matches, mon = self._find_icon(body.get("name", ""), body.get("display"), body.get("region", ""), float(body.get("threshold", 0.85)))
+        matches, mon = self._find_icon(
+            body.get("name", ""),
+            body.get("display"),
+            body.get("region", ""),
+            float(body.get("threshold", 0.85)),
+            multiscale=bool(body.get("multiscale", True)),
+        )
         if not matches:
             return {"ok": False, "error": f"Icon not found: {body.get('name')}", "display": mon["alias"], "ms": int((time.perf_counter() - t0) * 1000)}
         idx = int(body.get("index", 0))
@@ -600,13 +730,32 @@ class DesktopState:
         entry = dict(body.get("route") or {})
         mon, _ = self._get_mon(entry.get("display"))
         entry.setdefault("display", mon["alias"])
-        if "last_xy" in entry and len(entry["last_xy"]) == 2:
+        norm_xy = None
+        ref = entry.get("window_rect") or [mon["x"], mon["y"], mon["w"], mon["h"]]
+        if "last_xy" in entry and len(entry["last_xy"]) == 2 and ref[2] > 0 and ref[3] > 0:
             lx, ly = entry["last_xy"]
-            ref = entry.get("window_rect") or [mon["x"], mon["y"], mon["w"], mon["h"]]
-            if ref[2] > 0 and ref[3] > 0:
-                entry["norm_xy"] = [round((lx - ref[0]) / float(ref[2]), 5), round((ly - ref[1]) / float(ref[3]), 5)]
+            norm_xy = [round((lx - ref[0]) / float(ref[2]), 5), round((ly - ref[1]) / float(ref[3]), 5)]
+            entry["norm_xy"] = norm_xy
         saved = self.routes.save(name, entry)
-        return {"ok": True, "name": name, "route": saved}
+
+        win_info = None
+        uia_els = []
+        if entry.get("window_regex"):
+            tres = self.op_tree({"display": entry.get("display"), "window": entry["window_regex"], "max_nodes": 40})
+            if tres.get("ok"):
+                win_info = tres.get("window")
+                uia_els = tres.get("elements") or []
+        sig = compute_desktop_sig(win_info, uia_els)
+        cached = self.graph.save_edge(
+            name=name,
+            from_sig=sig["sig"],
+            selector={k: v for k, v in entry.items() if k in ("uia_query", "icon", "text_regex", "region", "lang", "window_regex", "button", "double")},
+            anchor=entry.get("anchor"),
+            norm_xy=norm_xy,
+            ref_size=[int(ref[2]), int(ref[3])],
+            sensitive=sig["sensitive"],
+        )
+        return {"ok": True, "name": name, "route": saved, "graph_cached": cached, "state_sig": sig["sig"]}
 
     def op_route_run(self, body: dict) -> dict:
         name = _safe_name(body.get("name", ""))
@@ -616,6 +765,10 @@ class DesktopState:
         dry_run = bool(body.get("dry_run", False))
         if route.get("steps"):
             return self.op_batch({"steps": route["steps"], "stop_on_error": True, "dry_run": dry_run})
+
+        edge = self.graph.get_edge(name)
+        if edge and edge["status"] == "STALE" and not body.get("ignore_stale", False):
+            return {"ok": False, "code": "ROUTE_STALE", "error": f"Route '{name}' is quarantined as STALE"}
 
         display = route.get("display")
         mon, _ = self._get_mon(display)
@@ -638,6 +791,7 @@ class DesktopState:
                 win = res.get("window") or {}
                 if not dry_run and el.get("cx") is not None:
                     self.routes.update_xy(name, el["cx"], el["cy"], ref_rect=win.get("rect"))
+                    self.graph.record_edge_outcome(name, True)
                 return {**res, "strategy": "uia", "name": name}
 
         if route.get("icon"):
@@ -646,10 +800,11 @@ class DesktopState:
                 if m:
                     tx, ty = m[0]["cx"], m[0]["cy"]
                     if dry_run:
-                        return {"ok": True, "dry_run": True, "name": name, "strategy": "icon", "x": tx, "y": ty}
+                        return {"ok": True, "dry_run": True, "name": name, "strategy": f"icon:{m[0].get('match_mode', 'exact')}", "x": tx, "y": ty}
                     cres, _ = self._physical_click(tx, ty, int(route.get("button", 1)), bool(route.get("double", False)))
                     self.routes.update_xy(name, tx, ty, ref_rect=[mon["x"], mon["y"], mon["w"], mon["h"]])
-                    return {**cres, "strategy": "icon", "name": name}
+                    self.graph.record_edge_outcome(name, True)
+                    return {**cres, "strategy": f"icon:{m[0].get('match_mode', 'exact')}", "name": name}
             except FileNotFoundError:
                 pass
 
@@ -661,6 +816,7 @@ class DesktopState:
                 t = res.get("target") or {}
                 if not dry_run and t.get("cx") is not None:
                     self.routes.update_xy(name, t["cx"], t["cy"], ref_rect=[mon["x"], mon["y"], mon["w"], mon["h"]])
+                    self.graph.record_edge_outcome(name, True)
                 return {**res, "strategy": "ocr", "name": name}
 
         if route.get("norm_xy") and len(route["norm_xy"]) == 2:
@@ -677,6 +833,7 @@ class DesktopState:
             if dry_run:
                 return {"ok": True, "dry_run": True, "name": name, "strategy": "norm_xy", "x": tx, "y": ty}
             cres, _ = self._physical_click(tx, ty, int(route.get("button", 1)), bool(route.get("double", False)))
+            self.graph.record_edge_outcome(name, bool(cres.get("ok")))
             return {**cres, "strategy": "norm_xy", "name": name}
 
         if route.get("last_xy") and len(route["last_xy"]) == 2:
@@ -684,153 +841,153 @@ class DesktopState:
             if dry_run:
                 return {"ok": True, "dry_run": True, "name": name, "strategy": "last_xy", "x": tx, "y": ty}
             cres, _ = self._physical_click(tx, ty, int(route.get("button", 1)), bool(route.get("double", False)))
+            self.graph.record_edge_outcome(name, bool(cres.get("ok")))
             return {**cres, "strategy": "last_xy", "name": name}
 
+        self.graph.record_edge_outcome(name, False)
         return {"ok": False, "error": f"Route target '{name}' not resolved"}
 
+    def _exec_single_step(self, action: str, step: dict, step_dry: bool) -> dict:
+        if action == "sleep":
+            ms = int(step.get("ms", 100))
+            if not step_dry:
+                time.sleep(max(0, ms) / 1000.0)
+            return {"ok": True, "slept_ms": ms, "dry_run": step_dry}
+        if action == "windows":
+            return self.op_windows(step)
+        if action == "focus":
+            return self.op_focus(step) if not step_dry else {"ok": True, "dry_run": True, "window": step.get("window", "")}
+        if action == "tree":
+            return self.op_tree(step)
+        if action == "expect_window":
+            wres = self.op_windows(step)
+            return {"ok": bool(wres.get("ok") and wres.get("count", 0) > 0), "count": wres.get("count", 0)}
+        if action == "click_element":
+            return self.op_click_element({**step, "dry_run": step_dry})
+        if action == "set_value":
+            return self.op_set_value({**step, "dry_run": step_dry})
+        if action == "click":
+            return self.op_click({**step, "dry_run": step_dry})
+        if action == "move":
+            return self.op_move({**step, "dry_run": step_dry})
+        if action == "drag":
+            return self.op_drag({**step, "dry_run": step_dry})
+        if action == "scroll":
+            return self.op_scroll({**step, "dry_run": step_dry})
+        if action == "type":
+            return self.op_type({**step, "dry_run": step_dry})
+        if action == "key":
+            return self.op_key({**step, "dry_run": step_dry})
+        if action == "ocr":
+            return self.op_ocr(step)
+        if action == "ground":
+            return self.op_ground(step)
+        if action == "diff_crop":
+            return self.op_diff_crop(step)
+        if action == "screenshot":
+            return self.op_screenshot(step)
+        if action == "wait_stable":
+            return self.op_wait_stable(step)
+        if action in ("wait_text", "expect_text"):
+            req = dict(step)
+            if action == "expect_text" and "timeout_sec" not in req:
+                req["timeout_sec"] = 0.1
+            return self.op_wait_text(req)
+        if action == "wait_element":
+            return self.op_wait_element(step)
+        if action == "click_text":
+            return self.op_click_text({**step, "dry_run": step_dry})
+        if action in ("find_icon", "expect_icon"):
+            return self.op_icon_find(step)
+        if action == "click_icon":
+            return self.op_icon_click({**step, "dry_run": step_dry})
+        if action == "route_run":
+            return self.op_route_run({**step, "dry_run": step_dry})
+        return {"ok": False, "error": f"Unknown batch action: {action}"}
+
     def op_batch(self, body: dict) -> dict:
-        t0 = time.perf_counter()
-        steps = body.get("steps") or []
-        stop_on_error = bool(body.get("stop_on_error", True))
-        global_dry = bool(body.get("dry_run", False))
-        abort_on_jump = bool(body.get("abort_on_unexpected_change", False))
-        jump_threshold = float(body.get("jump_threshold", 0.35))
+        display_hint = body.get("display")
 
-        expected_cursor: tuple[int, int] | None = None
-        baseline_frame = None
-        if abort_on_jump:
-            _, baseline_frame, _, _, _ = self._capture_mon(body.get("display"), "")
+        def _cap():
+            _, full, mon, _, _ = self._capture_mon(display_hint, "")
+            ign = mon["taskbar_h"] + 6 if mon["taskbar_h"] > 0 else 0
+            return full, (mon["x"], mon["y"]), ign
 
-        results = []
-        ok_all = True
-        for i, step in enumerate(steps):
-            action = str(step.get("action") or step.get("op") or "").lower().replace("-", "_")
-            step_dry = global_dry or bool(step.get("dry_run", False))
+        def _ocr_fn(img, reg, origin):
+            mon, _ = self._get_mon(display_hint)
+            return self.ocr.recognize_bgr(img, region=reg, origin=origin, lang="en", dpi=int(mon.get("dpi", 96)))
 
-            if not step_dry and action in ("click", "move", "drag", "scroll", "type", "key", "click_text", "click_icon"):
-                intr = self._check_user_interrupt(expected_cursor)
-                if intr:
-                    results.append({"step": i, "action": action, **intr})
-                    ok_all = False
-                    break
+        def _check_modal():
+            mon, _ = self._get_mon(display_hint)
+            mon_rect = None if mon.get("is_all") else [mon["x"], mon["y"], mon["w"], mon["h"]]
+            return self.uia.call("check_modal", monitor_rect=mon_rect)
 
-            if abort_on_jump and action in ("click", "click_text", "click_icon", "key", "type", "scroll") and baseline_frame is not None:
-                _, cur_frame, cur_mon, _, _ = self._capture_mon(step.get("display") or body.get("display"), "")
-                eff_ign = cur_mon["taskbar_h"] + 6 if cur_mon["taskbar_h"] > 0 else 0
-                dr = compare_frames_bgr(baseline_frame, cur_frame, ignore_bottom_px=eff_ign, step=3, threshold=48)
-                if dr["changed_ratio"] > jump_threshold or dr["resized"]:
-                    out_p = os.path.join(self.cache_dir, "diff_unexpected_change.png")
-                    crop = make_diff_crop(baseline_frame, cur_frame, out_p, abs_origin=(cur_mon["x"], cur_mon["y"]), ignore_bottom_px=eff_ign)
-                    results.append({"step": i, "action": action, "ok": False, "code": "UNEXPECTED_CHANGE", "diff": crop})
-                    ok_all = False
-                    break
+        def _win_title():
+            fg = self.uia.call("foreground")
+            return str(fg.get("title") or "")
 
-            try:
-                if action == "sleep":
-                    ms = int(step.get("ms", 100))
-                    if not step_dry:
-                        time.sleep(max(0, ms) / 1000.0)
-                    r = {"ok": True, "slept_ms": ms, "dry_run": step_dry}
-                elif action == "windows":
-                    r = self.op_windows(step)
-                elif action == "focus":
-                    r = self.op_focus(step) if not step_dry else {"ok": True, "dry_run": True, "window": step.get("window", "")}
-                elif action == "tree":
-                    r = self.op_tree(step)
-                elif action == "expect_window":
-                    wres = self.op_windows(step)
-                    r = {"ok": bool(wres.get("ok") and wres.get("count", 0) > 0), "count": wres.get("count", 0)}
-                elif action == "click_element":
-                    r = self.op_click_element({**step, "dry_run": step_dry})
-                    if r.get("ok") and not step_dry and r.get("fallback_click"):
-                        expected_cursor = win_input.get_cursor_pos()
-                elif action == "set_value":
-                    r = self.op_set_value({**step, "dry_run": step_dry})
-                elif action == "click":
-                    r = self.op_click({**step, "dry_run": step_dry})
-                    if r.get("ok") and not step_dry:
-                        expected_cursor = win_input.get_cursor_pos()
-                elif action == "move":
-                    r = self.op_move({**step, "dry_run": step_dry})
-                    if r.get("ok") and not step_dry:
-                        expected_cursor = (int(step["x"]), int(step["y"]))
-                elif action == "drag":
-                    r = self.op_drag({**step, "dry_run": step_dry})
-                    if r.get("ok") and not step_dry:
-                        expected_cursor = (int(step["x2"]), int(step["y2"]))
-                elif action == "scroll":
-                    r = self.op_scroll({**step, "dry_run": step_dry})
-                    if r.get("ok") and not step_dry:
-                        expected_cursor = (int(step["x"]), int(step["y"]))
-                elif action == "type":
-                    r = self.op_type({**step, "dry_run": step_dry})
-                elif action == "key":
-                    r = self.op_key({**step, "dry_run": step_dry})
-                elif action == "ocr":
-                    r = self.op_ocr(step)
-                elif action == "diff_crop":
-                    r = self.op_diff_crop(step)
-                elif action == "screenshot":
-                    r = self.op_screenshot(step)
-                elif action == "wait_stable":
-                    r = self.op_wait_stable(step)
-                elif action in ("wait_text", "expect_text"):
-                    req = dict(step)
-                    if action == "expect_text" and "timeout_sec" not in req:
-                        req["timeout_sec"] = 0.1
-                    r = self.op_wait_text(req)
-                elif action == "wait_element":
-                    r = self.op_wait_element(step)
-                elif action == "click_text":
-                    r = self.op_click_text({**step, "dry_run": step_dry})
-                    if r.get("ok") and not step_dry:
-                        expected_cursor = win_input.get_cursor_pos()
-                elif action in ("find_icon", "expect_icon"):
-                    r = self.op_icon_find(step)
-                elif action == "click_icon":
-                    r = self.op_icon_click({**step, "dry_run": step_dry})
-                    if r.get("ok") and not step_dry:
-                        expected_cursor = win_input.get_cursor_pos()
-                elif action == "route_run":
-                    r = self.op_route_run({**step, "dry_run": step_dry})
-                else:
-                    r = {"ok": False, "error": f"Unknown batch action: {action}"}
-            except Exception as exc:
-                r = {"ok": False, "error": str(exc)}
+        def _check_uia(query: dict) -> dict:
+            mon, _ = self._get_mon(query.get("display") or display_hint)
+            mon_rect = None if mon.get("is_all") else [mon["x"], mon["y"], mon["w"], mon["h"]]
+            return self.uia.call(
+                "find_element",
+                window_regex=query.get("window") or "",
+                monitor_rect=mon_rect,
+                name_regex=query.get("name_re") or query.get("find") or "",
+                control_type=query.get("control_type") or "",
+                automation_id=query.get("automation_id") or "",
+                dry_run=True,
+            )
 
-            results.append({"step": i, "action": action, **r})
-            if not r.get("ok"):
-                ok_all = False
-                if stop_on_error:
-                    break
-            elif abort_on_jump and not step_dry and action in (
-                "click",
-                "click_text",
-                "click_icon",
-                "click_element",
-                "key",
-                "type",
-                "scroll",
-                "wait_stable",
-                "wait_text",
-            ):
-                _, baseline_frame, _, _, _ = self._capture_mon(step.get("display") or body.get("display"), "")
+        def _env():
+            mon, _ = self._get_mon(display_hint)
+            fg = self.uia.call("foreground")
+            cx, cy = win_input.get_cursor_pos()
+            return {
+                "display": mon["alias"],
+                "active_window": {"title": fg.get("title", ""), "class": fg.get("class", ""), "rect": fg.get("rect")},
+                "cursor_xy": [cx, cy],
+                "user_idle_ms": win_input.get_user_idle_ms(),
+            }
 
-        return {
-            "ok": ok_all,
-            "steps_done": len(results),
-            "steps_total": len(steps),
-            "results": results,
-            "ms": int((time.perf_counter() - t0) * 1000),
-        }
+        def _sig(_frame):
+            fg = self.uia.call("foreground")
+            return compute_desktop_sig(fg)["sig"]
+
+        return run_speculative_batch(
+            steps=body.get("steps") or [],
+            execute_step=self._exec_single_step,
+            capture_frame=_cap,
+            ocr_fn=_ocr_fn,
+            check_interrupt=self._check_user_interrupt,
+            check_modal=_check_modal,
+            get_env=_env,
+            get_win_title=_win_title,
+            check_uia=_check_uia,
+            get_clipboard=None,
+            get_state_sig=_sig,
+            get_cursor_xy=win_input.get_cursor_pos,
+            cache_dir=self.cache_dir,
+            state_graph=self.graph,
+            stop_on_error=bool(body.get("stop_on_error", True)),
+            global_dry=bool(body.get("dry_run", False)),
+            abort_on_jump=bool(body.get("abort_on_unexpected_change", False)),
+            jump_threshold=float(body.get("jump_threshold", 0.25)),
+        )
+
+    def op_graph_wal(self, body: dict) -> dict:
+        return {"ok": True, "entries": self.graph.list_wal(body.get("batch_id"), int(body.get("limit", 50)))}
 
     def close(self) -> None:
         self.uia.close()
         self.ocr.close()
+        self.graph.close()
 
 
 def _make_handler(state: DesktopState, token: str):
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, format, *args):
             return
 
@@ -880,6 +1037,7 @@ def _make_handler(state: DesktopState, token: str):
                     "/tree": state.op_tree,
                     "/screenshot": state.op_screenshot,
                     "/ocr": state.op_ocr,
+                    "/ground": state.op_ground,
                     "/diff-crop": state.op_diff_crop,
                     "/wait-stable": state.op_wait_stable,
                     "/wait-text": state.op_wait_text,
@@ -899,6 +1057,7 @@ def _make_handler(state: DesktopState, token: str):
                     "/route/save": state.op_route_save,
                     "/route/run": state.op_route_run,
                     "/batch": state.op_batch,
+                    "/graph/wal": state.op_graph_wal,
                 }
                 fn = routes.get(self.path)
                 if fn is None:

@@ -1,4 +1,4 @@
-"""Persistent VNC/RFB virtual-display daemon (shared=1, warm OCR, icons, resize-resilient routes, batch)."""
+"""Persistent VNC/RFB virtual-display daemon v0.2 (ZRLE, ContinuousUpdates, Fence, bilingual OCR, icon detection, speculative batch, SQLite graph)."""
 
 from __future__ import annotations
 
@@ -12,16 +12,23 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from deskpilot.core.icon_detector import (
+    OpenVinoIconDetector,
+    detect_icons_bgr,
+    match_template_resilient,
+    render_som_and_ground,
+)
 from deskpilot.core.key_backend import build_key_backend
 from deskpilot.core.ocr_worker import OcrWorker
 from deskpilot.core.rfb_client import RfbClient
+from deskpilot.core.speculative import run_speculative_batch
+from deskpilot.core.state_graph import UIStateGraph, compute_vnc_sig
 from deskpilot.core.vision import (
     RouteCache,
     compare_frames_bgr,
     filter_ocr_lines,
     load_image,
     make_diff_crop,
-    match_template_bgr,
     parse_region,
     save_image,
 )
@@ -36,11 +43,26 @@ def _safe_name(name: str) -> str:
     return name
 
 
+def _maybe_load_icon_detector(cache_dir: str) -> OpenVinoIconDetector | None:
+    model_path = os.environ.get("DESKPILOT_ICON_MODEL", "").strip()
+    if not model_path:
+        default_p = os.path.join(os.path.expanduser("~"), ".deskpilot", "models", "icon_detect.onnx")
+        if os.path.exists(default_p):
+            model_path = default_p
+    if not model_path or not os.path.exists(model_path):
+        return None
+    try:
+        return OpenVinoIconDetector(model_path, cache_dir=os.path.join(cache_dir, "ov_cache"))
+    except Exception:
+        return None
+
+
 class VncState:
     def __init__(self, cache_dir: str, vnc_host: str, vnc_port: int, key_backend: str = "rfb"):
         self.cache_dir = cache_dir
         self.icons_dir = os.path.join(cache_dir, "icons")
         self.routes_file = os.path.join(cache_dir, "routes.json")
+        self.graph_file = os.path.join(cache_dir, "state_graph.db")
         os.makedirs(self.cache_dir, exist_ok=True)
         os.makedirs(self.icons_dir, exist_ok=True)
         self.start_ts = time.time()
@@ -49,9 +71,12 @@ class VncState:
         self.keys = build_key_backend(self.rfb, mode=key_backend)
         self.ocr = OcrWorker(self.cache_dir)
         self.routes = RouteCache(self.routes_file)
+        self.graph = UIStateGraph(self.graph_file)
+        self.ov_detector = _maybe_load_icon_detector(self.cache_dir)
         self.lock = threading.Lock()
         self.prev_frames: dict = {}
         self.prev_ocr: dict = {}
+        self.prev_seq: dict = {}
         self.prev_resize_seq: dict = {}
         self.server: ThreadingHTTPServer | None = None
 
@@ -65,6 +90,7 @@ class VncState:
         meta = self.rfb.get_meta()
         return {
             "ok": True,
+            "version": "0.2.0",
             "pid": os.getpid(),
             "vnc_host": self.rfb.host,
             "vnc_port": self.rfb.port,
@@ -73,6 +99,12 @@ class VncState:
             "height": meta["height"],
             "frame_seq": meta["frame_seq"],
             "resize_seq": meta["resize_seq"],
+            "last_encoding": meta["last_encoding"],
+            "bytes_received": meta["bytes_received"],
+            "continuous_active": meta["continuous_active"],
+            "fence_supported": meta["fence_supported"],
+            "ocr_backend": self.ocr.active_backend,
+            "icon_detector": "openvino" if self.ov_detector is not None else "opencv",
             "last_error": meta["last_error"],
             "uptime_sec": round(time.time() - self.start_ts, 1),
         }
@@ -91,17 +123,35 @@ class VncState:
 
     def op_ocr(self, body: dict) -> dict:
         t0 = time.perf_counter()
-        frame, w, h, _, rseq = self.get_frame()
+        frame, w, h, seq, rseq = self.get_frame()
         reg = parse_region(body.get("region", ""), w, h)
         cache_key = body.get("cache_key") or "vnc"
-        res = self.ocr.recognize_bgr(frame, region=reg, origin=(0, 0), lang=body.get("lang") or "en")
+        incremental = bool(body.get("incremental", True)) and reg is None
+        with self.lock:
+            prev_lines = self.prev_ocr.get(cache_key)
+            prev_frame = self.prev_frames.get(cache_key)
+            prev_seq = self.prev_seq.get(cache_key, -1)
+            prev_rseq = self.prev_resize_seq.get(cache_key, -1)
+        if incremental and prev_rseq == rseq and prev_lines is not None and prev_seq >= 0:
+            _, union_rect, cur_seq = self.rfb.get_dirty_since(prev_seq)
+            res = self.ocr.recognize_incremental(
+                frame,
+                prev_frame,
+                prev_lines,
+                origin=(0, 0),
+                lang=body.get("lang") or "en",
+                dpi=96,
+                dirty_rect_hint=union_rect if union_rect is not None else (0, 0, 0, 0) if cur_seq == prev_seq else None,
+            )
+        else:
+            res = self.ocr.recognize_bgr(frame, region=reg, origin=(0, 0), lang=body.get("lang") or "en", dpi=96)
         if not res["ok"]:
             return res
         with self.lock:
-            prev_lines = self.prev_ocr.get(cache_key)
             self.prev_ocr[cache_key] = res["lines"]
             if reg is None:
                 self.prev_frames[cache_key] = frame
+                self.prev_seq[cache_key] = seq
                 self.prev_resize_seq[cache_key] = rseq
         shown, total = filter_ocr_lines(
             res["lines"],
@@ -116,8 +166,49 @@ class VncState:
             "total": total,
             "width": reg[2] if reg else w,
             "height": reg[3] if reg else h,
+            "backend": res.get("backend", self.ocr.active_backend),
+            "incremental": bool(res.get("incremental", False)),
             "ms": int((time.perf_counter() - t0) * 1000),
             "engine_ms": res.get("engine_ms", 0),
+        }
+
+    def op_ground(self, body: dict) -> dict:
+        t0 = time.perf_counter()
+        frame, w, h, _, _ = self.get_frame()
+        reg = parse_region(body.get("region", ""), w, h)
+        origin = (0, 0)
+        view = frame
+        if reg:
+            rx, ry, rw, rh = reg
+            view = frame[ry : ry + rh, rx : rx + rw]
+            origin = (rx, ry)
+        ocr_res = self.ocr.recognize_bgr(view, region=None, origin=origin, lang=body.get("lang") or "en", dpi=96)
+        ocr_lines = ocr_res.get("lines") or []
+        ocr_boxes = [(int(ln["x"]), int(ln["y"]), int(ln["w"]), int(ln["h"])) for ln in ocr_lines if "x" in ln]
+        icons, icon_ms = detect_icons_bgr(view, ocr_boxes=ocr_boxes, origin=origin, ov_detector=self.ov_detector)
+        som_out = body.get("som_out") or (os.path.join(self.cache_dir, "ground_som.png") if body.get("with_som", False) else None)
+        zoom_reg = parse_region(body.get("zoom_region", ""), view.shape[1], view.shape[0])
+        zoom_out = os.path.join(self.cache_dir, "ground_zoom.png") if zoom_reg else None
+        payload = render_som_and_ground(
+            view,
+            ocr_lines=ocr_lines,
+            icon_boxes=icons,
+            origin=origin,
+            som_out_path=som_out,
+            zoom_region=zoom_reg,
+            zoom_out_path=zoom_out,
+            dpi=96,
+            max_elements=int(body.get("max_elements", 120)),
+        )
+        sig = compute_vnc_sig(frame, ocr_lines=ocr_lines)
+        return {
+            "ok": True,
+            **payload,
+            "state_sig": sig["sig"],
+            "sensitive": sig["sensitive"],
+            "ocr_backend": ocr_res.get("backend", self.ocr.active_backend),
+            "icon_ms": icon_ms,
+            "ms": int((time.perf_counter() - t0) * 1000),
         }
 
     def op_diff_crop(self, body: dict) -> dict:
@@ -141,53 +232,49 @@ class VncState:
 
     def op_wait_stable(self, body: dict) -> dict:
         t0 = time.perf_counter()
-        stable_sec = float(body.get("stable_sec", 2.0))
-        timeout_sec = float(body.get("timeout_sec", 60))
+        stable_sec = float(body.get("stable_sec", 0.45))
+        timeout_sec = float(body.get("timeout_sec", 30))
         ignore_bottom = int(body.get("ignore_bottom_px", 48))
         cache_key = body.get("cache_key") or "vnc"
         reg_str = body.get("region") or ""
         skip_ocr = bool(body.get("skip_ocr", False))
 
-        last_frame, w, h, _, rseq = self.get_frame()
+        last_frame, w, h, last_seq, rseq = self.get_frame()
         reg = parse_region(reg_str, w, h)
-        last_view = last_frame[reg[1] : reg[1] + reg[3], reg[0] : reg[0] + reg[2]] if reg else last_frame
-        eff_ignore = 0 if reg else ignore_bottom
-
         stable_since = None
         deadline = time.perf_counter() + timeout_sec
         changes_seen = 0
         while time.perf_counter() < deadline:
-            time.sleep(0.2)
-            cur_frame, cw, ch, _, crseq = self.get_frame()
-            if cw != w or ch != h or crseq != rseq:
-                w, h, rseq = cw, ch, crseq
-                reg = parse_region(reg_str, w, h)
-                changes_seen += 1
-                stable_since = None
-                last_frame = cur_frame
-                last_view = cur_frame[reg[1] : reg[1] + reg[3], reg[0] : reg[0] + reg[2]] if reg else cur_frame
-                continue
-            cur_view = cur_frame[reg[1] : reg[1] + reg[3], reg[0] : reg[0] + reg[2]] if reg else cur_frame
-            dr = compare_frames_bgr(last_view, cur_view, ignore_bottom_px=eff_ignore, step=2, threshold=36)
-            last_frame = cur_frame
-            last_view = cur_view
-            if dr["changed_samples"] < 25:
-                if stable_since is None:
-                    stable_since = time.perf_counter()
-                if time.perf_counter() - stable_since >= stable_sec:
-                    break
-            else:
-                changes_seen += 1
-                stable_since = None
+            time.sleep(0.08)
+            rects, union_rect, cur_seq = self.rfb.get_dirty_since(last_seq)
+            if cur_seq != last_seq and rects:
+                relevant = True
+                if reg and union_rect:
+                    rx, ry, rw, rh = reg
+                    ux, uy, uw, uh = union_rect
+                    relevant = not (ux + uw <= rx or rx + rw <= ux or uy + uh <= ry or ry + rh <= uy)
+                elif ignore_bottom > 0 and union_rect:
+                    relevant = union_rect[1] < max(1, h - ignore_bottom)
+                last_seq = cur_seq
+                if relevant:
+                    changes_seen += 1
+                    stable_since = None
+                    continue
+            if stable_since is None:
+                stable_since = time.perf_counter()
+            if time.perf_counter() - stable_since >= stable_sec:
+                break
 
+        last_frame, w, h, last_seq, rseq = self.get_frame()
         with self.lock:
             self.prev_frames[cache_key] = last_frame
+            self.prev_seq[cache_key] = last_seq
             self.prev_resize_seq[cache_key] = rseq
 
         status = "STABLE" if stable_since is not None else "TIMEOUT"
         lines_out, total = [], 0
         if not skip_ocr:
-            ocr_res = self.ocr.recognize_bgr(last_frame, region=reg, origin=(0, 0), lang=body.get("lang") or "en")
+            ocr_res = self.ocr.recognize_bgr(last_frame, region=reg, origin=(0, 0), lang=body.get("lang") or "en", dpi=96)
             if ocr_res["ok"]:
                 with self.lock:
                     prev_lines = self.prev_ocr.get(cache_key)
@@ -214,7 +301,7 @@ class VncState:
         if not find_re:
             return {"ok": False, "error": "Specify find regex"}
         timeout_sec = float(body.get("timeout_sec", 30))
-        poll_ms = max(100, int(body.get("poll_ms", 250)))
+        poll_ms = max(80, int(body.get("poll_ms", 180)))
         reg_str = body.get("region") or ""
         cache_key = body.get("cache_key") or "vnc"
         deadline = time.perf_counter() + timeout_sec
@@ -233,12 +320,13 @@ class VncState:
                 last_seq = seq
                 last_view = view
                 checks += 1
-                res = self.ocr.recognize_bgr(frame, region=reg, origin=(0, 0), lang=body.get("lang") or "en")
+                res = self.ocr.recognize_bgr(frame, region=reg, origin=(0, 0), lang=body.get("lang") or "en", dpi=96)
                 if res["ok"]:
                     matches, total = filter_ocr_lines(res["lines"], find_re=find_re, max_lines=50)
                     if total > 0:
                         with self.lock:
                             self.prev_frames[cache_key] = frame
+                            self.prev_seq[cache_key] = seq
                             self.prev_resize_seq[cache_key] = rseq
                             self.prev_ocr[cache_key] = res["lines"]
                         return {
@@ -250,7 +338,13 @@ class VncState:
                             "ms": int((time.perf_counter() - t0) * 1000),
                         }
             if time.perf_counter() >= deadline:
-                return {"ok": False, "found": False, "error": f"Text not found within {timeout_sec}s: {find_re}", "checks": checks, "ms": int((time.perf_counter() - t0) * 1000)}
+                return {
+                    "ok": False,
+                    "found": False,
+                    "error": f"Text not found within {timeout_sec}s: {find_re}",
+                    "checks": checks,
+                    "ms": int((time.perf_counter() - t0) * 1000),
+                }
             time.sleep(poll_ms / 1000.0)
 
     def op_click(self, body: dict) -> dict:
@@ -266,6 +360,8 @@ class VncState:
                 return {"ok": False, "error": f"Coordinates ({x},{y}) out of bounds {w}x{h}"}
             return {"ok": True, "dry_run": True, "x": x, "y": y, "button": button, "double": double, "ms": 0}
         self.rfb.pointer_click(x, y, button=button, double=double)
+        if body.get("sync_fence", False):
+            self.rfb.sync_fence(timeout=0.35)
         return {"ok": True, "x": x, "y": y, "button": button, "double": double, "via": "rfb", "ms": int((time.perf_counter() - t0) * 1000)}
 
     def op_move(self, body: dict) -> dict:
@@ -292,7 +388,17 @@ class VncState:
         hold_ms = int(body.get("hold_ms", 30))
         if body.get("dry_run", False):
             return {"ok": True, "dry_run": True, "text_len": len(text), "sequence": sequence}
-        return self.keys.send_key(text=text, sequence=sequence, hold_ms=hold_ms)
+        res = self.keys.send_key(text=text, sequence=sequence, hold_ms=hold_ms)
+        if body.get("sync_fence", False):
+            res["fence_ok"] = self.rfb.sync_fence(timeout=0.35)
+        return res
+
+    def op_clipboard(self, body: dict) -> dict:
+        op = str(body.get("op") or "get").lower()
+        if op == "set":
+            ok = self.rfb.send_clipboard_text(str(body.get("text") or ""))
+            return {"ok": ok, "via": "rfb_cut_text" if ok else "non_latin1_unsupported"}
+        return {"ok": True, "text": self.rfb.server_clipboard, "encoding": "iso-8859-1"}
 
     def op_click_text(self, body: dict) -> dict:
         t0 = time.perf_counter()
@@ -301,7 +407,7 @@ class VncState:
             return {"ok": False, "error": "Specify find regex"}
         frame, w, h, _, _ = self.get_frame()
         reg = parse_region(body.get("region", ""), w, h)
-        res = self.ocr.recognize_bgr(frame, region=reg, origin=(0, 0), lang=body.get("lang") or "en")
+        res = self.ocr.recognize_bgr(frame, region=reg, origin=(0, 0), lang=body.get("lang") or "en", dpi=96)
         if not res["ok"]:
             return res
         matches, total = filter_ocr_lines(res["lines"], find_re=find_re, max_lines=50)
@@ -328,7 +434,7 @@ class VncState:
         save_image(path, crop, fmt="png")
         return {"ok": True, "name": name, "path": path, "width": rw, "height": rh}
 
-    def _find_icon(self, frame, name: str, region_str: str = "", threshold: float = 0.85):
+    def _find_icon(self, frame, name: str, region_str: str = "", threshold: float = 0.85, multiscale: bool = True):
         _safe_name(name)
         path = os.path.join(self.icons_dir, f"{name}.png")
         if not os.path.exists(path):
@@ -336,18 +442,30 @@ class VncState:
         tmpl = load_image(path)
         h, w = frame.shape[:2]
         reg = parse_region(region_str, w, h)
-        return match_template_bgr(frame, tmpl, region=reg, origin=(0, 0), threshold=threshold)
+        return match_template_resilient(frame, tmpl, region=reg, origin=(0, 0), threshold=threshold, multiscale=multiscale, edge_fallback=True)
 
     def op_icon_find(self, body: dict) -> dict:
         t0 = time.perf_counter()
         frame, _, _, _, _ = self.get_frame()
-        matches = self._find_icon(frame, body.get("name", ""), body.get("region", ""), float(body.get("threshold", 0.85)))
+        matches = self._find_icon(
+            frame,
+            body.get("name", ""),
+            body.get("region", ""),
+            float(body.get("threshold", 0.85)),
+            bool(body.get("multiscale", True)),
+        )
         return {"ok": len(matches) > 0, "matches": matches, "ms": int((time.perf_counter() - t0) * 1000)}
 
     def op_icon_click(self, body: dict) -> dict:
         t0 = time.perf_counter()
         frame, _, _, _, _ = self.get_frame()
-        matches = self._find_icon(frame, body.get("name", ""), body.get("region", ""), float(body.get("threshold", 0.85)))
+        matches = self._find_icon(
+            frame,
+            body.get("name", ""),
+            body.get("region", ""),
+            float(body.get("threshold", 0.85)),
+            bool(body.get("multiscale", True)),
+        )
         if not matches:
             return {"ok": False, "error": f"Icon not found: {body.get('name')}", "ms": int((time.perf_counter() - t0) * 1000)}
         idx = int(body.get("index", 0))
@@ -362,12 +480,25 @@ class VncState:
     def op_route_save(self, body: dict) -> dict:
         name = _safe_name(body.get("name", ""))
         entry = dict(body.get("route") or {})
-        _, w, h, _, _ = self.get_frame()
+        frame, w, h, _, _ = self.get_frame()
+        sig = compute_vnc_sig(frame)
+        norm_xy = None
         if "last_xy" in entry and isinstance(entry["last_xy"], list) and len(entry["last_xy"]) == 2 and w > 0 and h > 0:
             x, y = entry["last_xy"]
-            entry["norm_xy"] = [round(x / float(w), 5), round(y / float(h), 5)]
+            norm_xy = [round(x / float(w), 5), round(y / float(h), 5)]
+            entry["norm_xy"] = norm_xy
             entry["ref_size"] = [w, h]
-        return {"ok": True, "name": name, "route": self.routes.save(name, entry)}
+        saved = self.routes.save(name, entry)
+        cached = self.graph.save_edge(
+            name=name,
+            from_sig=sig["sig"],
+            selector={k: v for k, v in entry.items() if k in ("icon", "text_regex", "region", "lang", "threshold", "button", "double")},
+            anchor=entry.get("anchor"),
+            norm_xy=norm_xy,
+            ref_size=[w, h],
+            sensitive=sig["sensitive"],
+        )
+        return {"ok": True, "name": name, "route": saved, "graph_cached": cached, "state_sig": sig["sig"]}
 
     def op_route_run(self, body: dict) -> dict:
         name = _safe_name(body.get("name", ""))
@@ -378,6 +509,10 @@ class VncState:
         if route.get("steps"):
             return self.op_batch({"steps": route["steps"], "stop_on_error": True, "dry_run": dry_run})
 
+        edge = self.graph.get_edge(name)
+        if edge and edge["status"] == "STALE" and not body.get("ignore_stale", False):
+            return {"ok": False, "code": "ROUTE_STALE", "error": f"Route '{name}' is quarantined as STALE"}
+
         frame, w, h, _, _ = self.get_frame()
         reg_str = route.get("region") or ""
         target = None
@@ -387,12 +522,12 @@ class VncState:
                 m = self._find_icon(frame, route["icon"], reg_str, float(route.get("threshold", 0.85)))
                 if m:
                     target = (m[0]["cx"], m[0]["cy"])
-                    strategy = "icon"
+                    strategy = f"icon:{m[0].get('match_mode', 'exact')}"
             except FileNotFoundError:
                 pass
         if target is None and route.get("text_regex"):
             reg = parse_region(reg_str, w, h)
-            res = self.ocr.recognize_bgr(frame, region=reg, origin=(0, 0), lang=route.get("lang") or "en")
+            res = self.ocr.recognize_bgr(frame, region=reg, origin=(0, 0), lang=route.get("lang") or "en", dpi=96)
             if res["ok"]:
                 m, _ = filter_ocr_lines(res["lines"], find_re=route["text_regex"], max_lines=10)
                 if m:
@@ -408,106 +543,102 @@ class VncState:
             strategy = "last_xy"
 
         if target is None:
+            self.graph.record_edge_outcome(name, False)
             return {"ok": False, "error": f"Route target '{name}' not resolved"}
         if dry_run:
             return {"ok": True, "dry_run": True, "name": name, "strategy": strategy, "x": target[0], "y": target[1]}
         self.rfb.pointer_click(target[0], target[1], button=int(route.get("button", 1)), double=bool(route.get("double", False)))
         self.routes.update_xy(name, target[0], target[1], ref_rect=(0, 0, w, h))
+        self.graph.record_edge_outcome(name, True)
         return {"ok": True, "name": name, "strategy": strategy, "x": target[0], "y": target[1], "via": "rfb"}
 
+    def _exec_single_step(self, action: str, step: dict, step_dry: bool) -> dict:
+        if action == "sleep":
+            ms = int(step.get("ms", 100))
+            if not step_dry:
+                time.sleep(max(0, ms) / 1000.0)
+            return {"ok": True, "slept_ms": ms, "dry_run": step_dry}
+        if action == "click":
+            return self.op_click({**step, "dry_run": step_dry})
+        if action == "move":
+            return self.op_move({**step, "dry_run": step_dry})
+        if action == "scroll":
+            return self.op_scroll({**step, "dry_run": step_dry})
+        if action in ("key", "type"):
+            return self.op_key({**step, "dry_run": step_dry})
+        if action == "ocr":
+            return self.op_ocr(step)
+        if action == "ground":
+            return self.op_ground(step)
+        if action == "diff_crop":
+            return self.op_diff_crop(step)
+        if action == "screenshot":
+            return self.op_screenshot(step)
+        if action == "wait_stable":
+            return self.op_wait_stable(step)
+        if action in ("wait_text", "expect_text"):
+            req = dict(step)
+            if action == "expect_text" and "timeout_sec" not in req:
+                req["timeout_sec"] = 0.1
+            return self.op_wait_text(req)
+        if action == "click_text":
+            return self.op_click_text({**step, "dry_run": step_dry})
+        if action in ("find_icon", "expect_icon"):
+            return self.op_icon_find(step)
+        if action == "click_icon":
+            return self.op_icon_click({**step, "dry_run": step_dry})
+        if action == "route_run":
+            return self.op_route_run({**step, "dry_run": step_dry})
+        return {"ok": False, "error": f"Unknown batch action: {action}"}
+
     def op_batch(self, body: dict) -> dict:
-        t0 = time.perf_counter()
-        steps = body.get("steps") or []
-        stop_on_error = bool(body.get("stop_on_error", True))
-        global_dry = bool(body.get("dry_run", False))
-        abort_on_jump = bool(body.get("abort_on_screen_jump", False))
-        jump_threshold = float(body.get("jump_threshold", 0.35))
+        def _cap():
+            frame, _, _, _, _ = self.get_frame()
+            return frame, (0, 0), 48
 
-        baseline_frame = None
-        if abort_on_jump:
-            baseline_frame, _, _, _, _ = self.get_frame()
+        def _ocr_fn(img, reg, origin):
+            return self.ocr.recognize_bgr(img, region=reg, origin=origin, lang="en", dpi=96)
 
-        results = []
-        ok_all = True
-        for i, step in enumerate(steps):
-            action = str(step.get("action") or step.get("op") or "").lower().replace("-", "_")
-            step_dry = global_dry or bool(step.get("dry_run", False))
+        def _env():
+            meta = self.rfb.get_meta()
+            return {"display": "vnc", "width": meta["width"], "height": meta["height"], "last_encoding": meta["last_encoding"]}
 
-            if abort_on_jump and action in ("click", "click_text", "click_icon", "key", "scroll") and baseline_frame is not None:
-                cur_frame, _, _, _, _ = self.get_frame()
-                dr = compare_frames_bgr(baseline_frame, cur_frame, ignore_bottom_px=48, step=3, threshold=48)
-                if dr["changed_ratio"] > jump_threshold or dr["resized"]:
-                    out_p = os.path.join(self.cache_dir, "diff_screen_jump.png")
-                    crop = make_diff_crop(baseline_frame, cur_frame, out_p, ignore_bottom_px=48)
-                    results.append({"step": i, "action": action, "ok": False, "code": "SCREEN_JUMP", "diff": crop})
-                    ok_all = False
-                    break
+        return run_speculative_batch(
+            steps=body.get("steps") or [],
+            execute_step=self._exec_single_step,
+            capture_frame=_cap,
+            ocr_fn=_ocr_fn,
+            check_interrupt=None,
+            check_modal=None,
+            get_env=_env,
+            get_win_title=None,
+            check_uia=None,
+            get_clipboard=lambda: self.rfb.server_clipboard,
+            get_state_sig=lambda f: compute_vnc_sig(f)["sig"],
+            get_cursor_xy=None,
+            cache_dir=self.cache_dir,
+            state_graph=self.graph,
+            stop_on_error=bool(body.get("stop_on_error", True)),
+            global_dry=bool(body.get("dry_run", False)),
+            abort_on_jump=bool(body.get("abort_on_screen_jump", False)),
+            jump_threshold=float(body.get("jump_threshold", 0.20)),
+        )
 
-            try:
-                if action == "sleep":
-                    ms = int(step.get("ms", 100))
-                    if not step_dry:
-                        time.sleep(max(0, ms) / 1000.0)
-                    r = {"ok": True, "slept_ms": ms, "dry_run": step_dry}
-                elif action == "click":
-                    r = self.op_click({**step, "dry_run": step_dry})
-                elif action == "move":
-                    r = self.op_move({**step, "dry_run": step_dry})
-                elif action == "scroll":
-                    r = self.op_scroll({**step, "dry_run": step_dry})
-                elif action in ("key", "type"):
-                    r = self.op_key({**step, "dry_run": step_dry})
-                elif action == "ocr":
-                    r = self.op_ocr(step)
-                elif action == "diff_crop":
-                    r = self.op_diff_crop(step)
-                elif action == "screenshot":
-                    r = self.op_screenshot(step)
-                elif action == "wait_stable":
-                    r = self.op_wait_stable(step)
-                elif action in ("wait_text", "expect_text"):
-                    req = dict(step)
-                    if action == "expect_text" and "timeout_sec" not in req:
-                        req["timeout_sec"] = 0.1
-                    r = self.op_wait_text(req)
-                elif action == "click_text":
-                    r = self.op_click_text({**step, "dry_run": step_dry})
-                elif action in ("find_icon", "expect_icon"):
-                    r = self.op_icon_find(step)
-                elif action == "click_icon":
-                    r = self.op_icon_click({**step, "dry_run": step_dry})
-                elif action == "route_run":
-                    r = self.op_route_run({**step, "dry_run": step_dry})
-                else:
-                    r = {"ok": False, "error": f"Unknown batch action: {action}"}
-            except Exception as exc:
-                r = {"ok": False, "error": str(exc)}
-
-            results.append({"step": i, "action": action, **r})
-            if not r.get("ok"):
-                ok_all = False
-                if stop_on_error:
-                    break
-            elif abort_on_jump and not step_dry and action in ("click", "click_text", "click_icon", "key", "scroll", "wait_stable", "wait_text"):
-                baseline_frame, _, _, _, _ = self.get_frame()
-
-        return {
-            "ok": ok_all,
-            "steps_done": len(results),
-            "steps_total": len(steps),
-            "results": results,
-            "ms": int((time.perf_counter() - t0) * 1000),
-        }
+    def op_graph_wal(self, body: dict) -> dict:
+        return {"ok": True, "entries": self.graph.list_wal(body.get("batch_id"), int(body.get("limit", 50)))}
 
     def close(self) -> None:
         self.rfb.stop()
         if self.keys is not self.rfb and hasattr(self.keys, "close"):
             self.keys.close()
         self.ocr.close()
+        self.graph.close()
 
 
 def _make_handler(state: VncState, token: str):
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, format, *args):
             return
 
@@ -548,6 +679,7 @@ def _make_handler(state: VncState, token: str):
                 routes = {
                     "/screenshot": state.op_screenshot,
                     "/ocr": state.op_ocr,
+                    "/ground": state.op_ground,
                     "/diff-crop": state.op_diff_crop,
                     "/wait-stable": state.op_wait_stable,
                     "/wait-text": state.op_wait_text,
@@ -555,6 +687,7 @@ def _make_handler(state: VncState, token: str):
                     "/move": state.op_move,
                     "/scroll": state.op_scroll,
                     "/key": state.op_key,
+                    "/clipboard": state.op_clipboard,
                     "/click-text": state.op_click_text,
                     "/icon/save": state.op_icon_save,
                     "/icon/find": state.op_icon_find,
@@ -562,6 +695,7 @@ def _make_handler(state: VncState, token: str):
                     "/route/save": state.op_route_save,
                     "/route/run": state.op_route_run,
                     "/batch": state.op_batch,
+                    "/graph/wal": state.op_graph_wal,
                 }
                 fn = routes.get(self.path)
                 if fn is None:
